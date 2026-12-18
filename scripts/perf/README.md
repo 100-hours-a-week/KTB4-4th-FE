@@ -1,6 +1,6 @@
 # 로컬 프로덕션 빌드 성능 측정 환경
 
-로컬 프로덕션 빌드(`next start`)를 배포 환경과 비슷한 조건에서 측정하기 위한 Caddy 리버스 프록시 설정입니다. 배포 환경의 ALB와 같이 `/api/v1/*` 요청은 백엔드로, 나머지 요청은 Next.js 서버로 전달하고, 브라우저와는 HTTPS·HTTP/2로 통신합니다.
+로컬 프로덕션 빌드(`next start`)를 배포 환경과 비슷한 조건에서 측정하기 위한 Caddy 리버스 프록시 설정입니다. 배포 환경의 ALB와 같이 `/api/v1/*` 요청과 익명대화 WebSocket(`/ws/*`) 연결은 백엔드로, 나머지 요청은 Next.js 서버로 전달하고, 브라우저와는 HTTPS·HTTP/2로 통신합니다.
 
 로컬 `next start`에는 개발 서버의 `/api/v1` rewrite가 적용되지 않아 브라우저의 API 요청이 404가 됩니다. 이 설정은 프로젝트 코드와 배포 이미지를 바꾸지 않고 이 문제를 해결합니다.
 
@@ -19,12 +19,12 @@ lsof -nP -iTCP:3000 -iTCP:3001 -iTCP:8080 -sTCP:LISTEN
 
 ## 구성
 
-| 주소                     | 역할                                                                |
-| ------------------------ | ------------------------------------------------------------------- |
-| `https://localhost:3000` | Caddy. 브라우저가 접속하는 측정 주소 (HTTP/2, Caddy 로컬 인증서)    |
-| `http://localhost:3001`  | `next start`. Caddy가 `/api/v1/*`를 제외한 요청을 전달함            |
-| `http://localhost:8080`  | 로컬 백엔드. Caddy가 `/api/v1/*` 요청을 전달함 (SSE 응답 즉시 전달) |
-| `http://localhost:3000`  | `npm run dev`. 로그인할 때만 Caddy 대신 잠시 실행함                 |
+| 주소                     | 역할                                                                                        |
+| ------------------------ | ------------------------------------------------------------------------------------------- |
+| `https://localhost:3000` | Caddy. 브라우저가 접속하는 측정 주소 (HTTP/2, Caddy 로컬 인증서)                            |
+| `http://localhost:3001`  | `next start`. Caddy가 `/api/v1/*`·`/ws/*`를 제외한 요청을 전달함                            |
+| `http://localhost:8080`  | 로컬 백엔드. Caddy가 `/api/v1/*` 요청(SSE 응답 즉시 전달)과 `/ws/*` WebSocket 연결을 전달함 |
+| `http://localhost:3000`  | `npm run dev`. 로그인할 때만 Caddy 대신 잠시 실행함                                         |
 
 Caddy는 `next.config.ts`가 붙이는 `Strict-Transport-Security` 헤더를 응답에서 제거합니다. 이 헤더가 브라우저에 저장되면 로그인용 `http://localhost:3000` 개발 서버에 접속할 수 없기 때문입니다.
 
@@ -84,6 +84,26 @@ Caddy를 처음 실행하면 로컬 인증 기관이 만들어지고 macOS 키�
 | `npm run build:perf:profile` | 렌더링 지표 (`render:*`)                                       | React 프로파일링 빌드. 실행이 조금 느려지므로 로딩·구간 지표는 측정하지 않음 |
 
 두 빌드는 같은 `.next` 폴더에 저장되므로 측정할 지표를 바꿀 때마다 다시 빌드하고 `next start`를 다시 실행합니다. 일반 `npm run build`와 배포 이미지에는 계측 코드가 꺼진 상태로 빌드됩니다.
+
+## 익명대화 WebSocket 확인
+
+익명대화 WebSocket을 확인할 때는 WebSocket 주소를 측정 주소(`wss://localhost:3000`)로 바꿔 빌드합니다.
+
+`.env.local`의 WebSocket 주소(`ws://localhost:8080/ws/v1/anonymous-chats`)를 그대로 빌드하면 `https://localhost:3000` 페이지에서 연결할 때 로그인 쿠키가 전달되지 않습니다. 로그인 쿠키는 `SameSite=Lax`이고 Chrome은 `https`와 `ws`(`http`)처럼 프로토콜이 다르면 다른 사이트로 보기 때문입니다. 백엔드는 쿠키 없는 연결을 `401`로 거절하고, 브라우저 콘솔에는 상태 코드 없이 `WebSocket connection ... failed`만 표시됩니다.
+
+WebSocket 주소를 바꾸면 페이지와 같은 주소로 연결되어 쿠키가 전달되고, Caddy가 `/ws/*` 연결을 백엔드로 전달합니다. `NEXT_PUBLIC_*` 값은 빌드할 때 코드에 들어가므로 빌드 명령에서 지정하며, 명령에 지정한 값이 `.env.local`보다 우선합니다.
+
+```bash
+NEXT_PUBLIC_ANONYMOUS_CHAT_WS_URL=wss://localhost:3000/ws/v1/anonymous-chats npm run build
+```
+
+측정 빌드에서 WebSocket도 확인하려면 같은 값을 `npm run build:perf` 앞에 붙입니다. 빌드 후 다음 명령이 파일 경로를 출력하면 바뀐 주소가 들어간 것입니다.
+
+```bash
+grep -rl "wss://localhost:3000/ws/v1/anonymous-chats" .next/static
+```
+
+DevTools Network 탭의 `소켓` 필터에서 요청 URL이 `wss://localhost:3000/ws/v1/anonymous-chats`이고 상태 코드가 `101`이면 연결된 것입니다.
 
 ## 계측 결과 확인
 

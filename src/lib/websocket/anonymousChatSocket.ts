@@ -3,7 +3,7 @@
 
 import { Client, Versions, type IFrame, type IMessage } from "@stomp/stompjs";
 
-import { redirectToLogin, refreshAccessToken } from "@/lib/api/client";
+import { ApiRequestError, redirectToLogin, refreshAccessToken } from "@/lib/api/client";
 import {
   ANONYMOUS_CHAT_HEARTBEAT_MS,
   ANONYMOUS_CHAT_MESSAGE_LENGTH,
@@ -15,7 +15,13 @@ import {
 import { useAnonymousChatStore } from "@/stores/anonymousChatStore";
 
 const INITIAL_RECONNECT_DELAY_MS = 5_000;
-const MAX_RECONNECT_DELAY_MS = 5 * 60_000;
+const MAX_RECONNECT_DELAY_MS = 30_000;
+// 서버 연결 제한(분당 20회) 안에서 즉시 재연결이 반복되지 않도록 두는 최소 간격
+const MIN_IMMEDIATE_RECONNECT_INTERVAL_MS = 5_000;
+// 서버 heartbeat(10초)를 두 번 연속 받지 못하면 끊긴 연결로 보는 기준으로 라이브러리 판단 기준과 같음
+const STALE_CONNECTION_THRESHOLD_MS = ANONYMOUS_CHAT_HEARTBEAT_MS.incoming * 2;
+// 리프레시 토큰도 만료·무효여서 다시 로그인해야 하는 토큰 갱신 실패 상태 코드
+const LOGIN_REQUIRED_REFRESH_STATUSES = new Set([401, 403]);
 const ONBOARDING_PATH = "/onboarding";
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -41,6 +47,14 @@ export interface AnonymousChatMessagePublishRequest {
 type PendingStompError =
   { type: "known"; error: AnonymousChatStompErrorPayload } | { type: "unknown" } | null;
 
+// backoff는 네트워크 복구 시 건너뛸 수 있고 rateLimit은 서버 요청 제한이므로 끝까지 지켜야 하는 대기
+type ReconnectWaitType = "backoff" | "rateLimit";
+
+interface PendingReconnect {
+  type: ReconnectWaitType;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 export interface AnonymousChatSocketConnectionEvent {
   isReconnect: boolean;
 }
@@ -58,8 +72,16 @@ let lifecycleVersion = 0;
 let shouldMaintainConnection = false;
 let pendingStompError: PendingStompError = null;
 let reconnectAttempt = 0;
-let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingReconnect: PendingReconnect | null = null;
 let isExplicitDeactivationInProgress = false;
+let lastImmediateReconnectAt = 0;
+let lastServerActivityAt = 0;
+let shouldReconnectImmediatelyAfterClose = false;
+// 브라우저는 WebSocket 연결 요청이 거절된 이유(401 등)를 알려주지 않으므로
+// STOMP 연결 전에 끊긴 시도는 토큰 만료 가능성이 있는 실패로 봄
+let hasConnectedInCurrentAttempt = false;
+// 서버 장애 중 갱신 요청이 반복되지 않도록 연속 실패마다 토큰 갱신은 한 번만 시도함
+let hasRefreshedTokenInFailureStreak = false;
 const listeners = new Set<AnonymousChatSocketListener>();
 
 function getBrokerUrl() {
@@ -93,11 +115,19 @@ function notifyListeners(notify: (listener: AnonymousChatSocketListener) => void
   });
 }
 
-function clearReconnectTimer() {
-  if (!reconnectTimer) return;
+function clearPendingReconnect() {
+  if (!pendingReconnect) return;
 
-  clearTimeout(reconnectTimer);
-  reconnectTimer = null;
+  clearTimeout(pendingReconnect.timer);
+  pendingReconnect = null;
+}
+
+function shouldRefreshTokenBeforeReconnect() {
+  return !hasConnectedInCurrentAttempt && !hasRefreshedTokenInFailureStreak;
+}
+
+function markServerActivity() {
+  lastServerActivityAt = Date.now();
 }
 
 function activateClient() {
@@ -106,21 +136,25 @@ function activateClient() {
   if (!shouldMaintainConnection || socketClient.active) return;
 
   lifecycleVersion += 1;
+  hasConnectedInCurrentAttempt = false;
   useAnonymousChatStore
     .getState()
     .setConnectionStatus(hasConnected ? "reconnecting" : "connecting");
   socketClient.activate();
 }
 
-function scheduleReconnect(delayMs: number) {
+function scheduleReconnect(delayMs: number, type: ReconnectWaitType) {
   if (!shouldMaintainConnection) return;
 
-  clearReconnectTimer();
+  clearPendingReconnect();
   useAnonymousChatStore.getState().setConnectionStatus("reconnecting");
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    activateClient();
-  }, delayMs);
+  pendingReconnect = {
+    type,
+    timer: setTimeout(() => {
+      pendingReconnect = null;
+      activateClient();
+    }, delayMs),
+  };
 }
 
 function scheduleBackoffReconnect() {
@@ -130,20 +164,24 @@ function scheduleBackoffReconnect() {
   );
 
   reconnectAttempt += 1;
-  scheduleReconnect(delayMs);
+  scheduleReconnect(delayMs, "backoff");
 }
 
 function handleConnect(socketClient: Client) {
   const isReconnect = hasConnected;
 
   hasConnected = true;
+  hasConnectedInCurrentAttempt = true;
+  hasRefreshedTokenInFailureStreak = false;
   pendingStompError = null;
+  markServerActivity();
   reconnectAttempt = 0;
-  clearReconnectTimer();
+  clearPendingReconnect();
   useAnonymousChatStore.getState().setConnectionError(null);
   useAnonymousChatStore.getState().setConnectionStatus("connected");
 
   socketClient.subscribe(ANONYMOUS_CHAT_STOMP_DESTINATIONS.events, (message) => {
+    markServerActivity();
     notifyListeners((listener) => listener.onMessage?.(message));
   });
 
@@ -180,7 +218,7 @@ async function recoverFromStompError(error: AnonymousChatStompErrorPayload) {
           ? INITIAL_RECONNECT_DELAY_MS
           : Math.ceil(retryAfterSeconds) * 1_000;
 
-      scheduleReconnect(delayMs);
+      scheduleReconnect(delayMs, "rateLimit");
       return;
     }
     case "COMMON_INTERNAL_SERVER_ERROR":
@@ -188,10 +226,39 @@ async function recoverFromStompError(error: AnonymousChatStompErrorPayload) {
   }
 }
 
+// 연결 전 실패가 토큰 만료 때문일 수 있으므로 토큰을 갱신한 뒤 바로 다시 연결함
+// 서버 장애로 갱신도 실패하면 로그인 화면으로 보내지 않고 기존 재시도를 이어감
+async function reconnectAfterTokenRefresh(closedLifecycleVersion: number) {
+  hasRefreshedTokenInFailureStreak = true;
+
+  try {
+    await refreshAccessToken();
+  } catch (error) {
+    if (closedLifecycleVersion !== lifecycleVersion || !shouldMaintainConnection) return;
+
+    if (error instanceof ApiRequestError && LOGIN_REQUIRED_REFRESH_STATUSES.has(error.status)) {
+      shouldMaintainConnection = false;
+      useAnonymousChatStore.getState().setConnectionStatus("disconnected");
+      redirectToLogin();
+      return;
+    }
+
+    scheduleBackoffReconnect();
+    return;
+  }
+
+  // 갱신을 기다리는 동안 연결이 종료되거나 다른 경로로 새 연결이 시작됐으면 중복 연결하지 않음
+  if (closedLifecycleVersion !== lifecycleVersion || !shouldMaintainConnection) return;
+
+  activateClient();
+}
+
 async function recoverClosedConnection(socketClient: Client, closedLifecycleVersion: number) {
   const stompError = pendingStompError;
+  const shouldReconnectImmediately = shouldReconnectImmediatelyAfterClose;
 
   pendingStompError = null;
+  shouldReconnectImmediatelyAfterClose = false;
   await socketClient.deactivate();
 
   if (closedLifecycleVersion !== lifecycleVersion) return;
@@ -202,6 +269,16 @@ async function recoverClosedConnection(socketClient: Client, closedLifecycleVers
   }
 
   if (!stompError) {
+    if (shouldRefreshTokenBeforeReconnect()) {
+      await reconnectAfterTokenRefresh(closedLifecycleVersion);
+      return;
+    }
+
+    if (shouldReconnectImmediately) {
+      activateClient();
+      return;
+    }
+
     scheduleBackoffReconnect();
     return;
   }
@@ -249,11 +326,14 @@ function createClient() {
     heartbeatIncoming: ANONYMOUS_CHAT_HEARTBEAT_MS.incoming,
     heartbeatOutgoing: ANONYMOUS_CHAT_HEARTBEAT_MS.outgoing,
     reconnectDelay: 0,
+    // 끊긴 연결을 닫을 때 종료 응답을 기다리지 않고 바로 버려 재연결 지연을 막음
+    discardWebsocketOnCommFailure: true,
     debug: () => undefined,
   });
 
   socketClient.onConnect = () => handleConnect(socketClient);
   socketClient.onStompError = handleStompError;
+  socketClient.onHeartbeatReceived = markServerActivity;
   socketClient.onWebSocketClose = (event) => handleWebSocketClose(socketClient, event);
 
   return socketClient;
@@ -275,8 +355,45 @@ export function addAnonymousChatSocketListener(listener: AnonymousChatSocketList
 
 export function openAnonymousChatSocket() {
   shouldMaintainConnection = true;
-  clearReconnectTimer();
+  clearPendingReconnect();
   activateClient();
+}
+
+// 네트워크 복구·탭 복귀 시 일반 재시도 대기를 건너뛰고 바로 연결함
+// 대기 중인 재시도가 backoff일 때만 동작하므로 연결 중, 종료 처리 중, 토큰 갱신 중,
+// 서버 요청 제한 대기 중, 연결 중단 상태에서는 아무것도 하지 않음
+export function reconnectAnonymousChatSocketNow() {
+  if (!shouldMaintainConnection || pendingReconnect?.type !== "backoff") return;
+
+  const now = Date.now();
+
+  // 간격 안의 반복 요청은 기존 backoff 대기를 그대로 유지함
+  if (now - lastImmediateReconnectAt < MIN_IMMEDIATE_RECONNECT_INTERVAL_MS) return;
+
+  lastImmediateReconnectAt = now;
+  clearPendingReconnect();
+  activateClient();
+}
+
+// 네트워크 전환·절전 복귀 후 연결된 것처럼 보이지만 실제로는 끊긴 연결을 닫고 바로 새로 연결함
+// 네트워크가 바뀐 경우(offline 이후 online)는 마지막 수신 시각과 관계없이 교체함
+export function replaceStaleAnonymousChatSocket({
+  isNetworkChanged,
+}: {
+  isNetworkChanged: boolean;
+}) {
+  const socketClient = client;
+
+  if (!shouldMaintainConnection || !socketClient?.connected) return;
+
+  const now = Date.now();
+  const isStale = isNetworkChanged || now - lastServerActivityAt > STALE_CONNECTION_THRESHOLD_MS;
+
+  if (!isStale || now - lastImmediateReconnectAt < MIN_IMMEDIATE_RECONNECT_INTERVAL_MS) return;
+
+  lastImmediateReconnectAt = now;
+  shouldReconnectImmediatelyAfterClose = true;
+  socketClient.forceDisconnect();
 }
 
 export function publishAnonymousChatMessage({
@@ -346,8 +463,11 @@ export async function closeAnonymousChatSocket() {
 
   shouldMaintainConnection = false;
   pendingStompError = null;
+  shouldReconnectImmediatelyAfterClose = false;
+  hasConnectedInCurrentAttempt = false;
+  hasRefreshedTokenInFailureStreak = false;
   reconnectAttempt = 0;
-  clearReconnectTimer();
+  clearPendingReconnect();
 
   if (socketClient) {
     isExplicitDeactivationInProgress = true;
