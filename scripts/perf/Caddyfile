@@ -19,6 +19,11 @@ https://localhost:3000 {
 		}
 	}
 
+	# 익명대화 WebSocket을 페이지와 같은 https 주소로 연결해 SameSite=Lax 로그인 쿠키가 전달되도록 백엔드로 전달함
+	handle /ws/* {
+		reverse_proxy localhost:8080
+	}
+
 	handle {
 		reverse_proxy localhost:3001
 	}
