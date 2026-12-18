@@ -598,17 +598,24 @@ export default function ChatRoom({
       }
     },
     onError: ({ userMessageId, attempt, message, retryable, restartRequired }) => {
-      if (attempt !== undefined && turn?.attempt !== null && attempt !== turn?.attempt) {
+      // AI 세션이 사라진 대화라 턴 유무나 시도 번호와 관계없이 새 대화 시작으로 안내함
+      if (restartRequired) {
+        clearTypingState();
+        expireConversation();
+        return;
+      }
+
+      // 현재 턴의 다른 시도에서 온 오류는 무시함
+      if (
+        attempt !== undefined &&
+        turn != null &&
+        turn.attempt !== null &&
+        attempt !== turn.attempt
+      ) {
         return;
       }
 
       clearTypingState();
-
-      // AI 세션이 사라진 대화라 어느 탭의 턴이든 새 대화 시작으로 안내함
-      if (restartRequired) {
-        expireConversation();
-        return;
-      }
 
       dispatch({ type: "TURN_FAILED", userMessageId, attempt, message, retryable });
     },
