@@ -3,7 +3,7 @@
 
 import { Client, Versions, type IFrame, type IMessage } from "@stomp/stompjs";
 
-import { redirectToLogin, refreshAccessToken } from "@/lib/api/client";
+import { ApiRequestError, redirectToLogin, refreshAccessToken } from "@/lib/api/client";
 import {
   ANONYMOUS_CHAT_HEARTBEAT_MS,
   ANONYMOUS_CHAT_MESSAGE_LENGTH,
@@ -20,6 +20,8 @@ const MAX_RECONNECT_DELAY_MS = 30_000;
 const MIN_IMMEDIATE_RECONNECT_INTERVAL_MS = 5_000;
 // 서버 heartbeat(10초)를 두 번 연속 받지 못하면 끊긴 연결로 보는 기준으로 라이브러리 판단 기준과 같음
 const STALE_CONNECTION_THRESHOLD_MS = ANONYMOUS_CHAT_HEARTBEAT_MS.incoming * 2;
+// 리프레시 토큰도 만료·무효여서 다시 로그인해야 하는 토큰 갱신 실패 상태 코드
+const LOGIN_REQUIRED_REFRESH_STATUSES = new Set([401, 403]);
 const ONBOARDING_PATH = "/onboarding";
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -75,6 +77,11 @@ let isExplicitDeactivationInProgress = false;
 let lastImmediateReconnectAt = 0;
 let lastServerActivityAt = 0;
 let shouldReconnectImmediatelyAfterClose = false;
+// 브라우저는 WebSocket 연결 요청이 거절된 이유(401 등)를 알려주지 않으므로
+// STOMP 연결 전에 끊긴 시도는 토큰 만료 가능성이 있는 실패로 봄
+let hasConnectedInCurrentAttempt = false;
+// 서버 장애 중 갱신 요청이 반복되지 않도록 연속 실패마다 토큰 갱신은 한 번만 시도함
+let hasRefreshedTokenInFailureStreak = false;
 const listeners = new Set<AnonymousChatSocketListener>();
 
 function getBrokerUrl() {
@@ -115,6 +122,10 @@ function clearPendingReconnect() {
   pendingReconnect = null;
 }
 
+function shouldRefreshTokenBeforeReconnect() {
+  return !hasConnectedInCurrentAttempt && !hasRefreshedTokenInFailureStreak;
+}
+
 function markServerActivity() {
   lastServerActivityAt = Date.now();
 }
@@ -125,6 +136,7 @@ function activateClient() {
   if (!shouldMaintainConnection || socketClient.active) return;
 
   lifecycleVersion += 1;
+  hasConnectedInCurrentAttempt = false;
   useAnonymousChatStore
     .getState()
     .setConnectionStatus(hasConnected ? "reconnecting" : "connecting");
@@ -159,6 +171,8 @@ function handleConnect(socketClient: Client) {
   const isReconnect = hasConnected;
 
   hasConnected = true;
+  hasConnectedInCurrentAttempt = true;
+  hasRefreshedTokenInFailureStreak = false;
   pendingStompError = null;
   markServerActivity();
   reconnectAttempt = 0;
@@ -212,6 +226,33 @@ async function recoverFromStompError(error: AnonymousChatStompErrorPayload) {
   }
 }
 
+// 연결 전 실패가 토큰 만료 때문일 수 있으므로 토큰을 갱신한 뒤 바로 다시 연결함
+// 서버 장애로 갱신도 실패하면 로그인 화면으로 보내지 않고 기존 재시도를 이어감
+async function reconnectAfterTokenRefresh(closedLifecycleVersion: number) {
+  hasRefreshedTokenInFailureStreak = true;
+
+  try {
+    await refreshAccessToken();
+  } catch (error) {
+    if (closedLifecycleVersion !== lifecycleVersion || !shouldMaintainConnection) return;
+
+    if (error instanceof ApiRequestError && LOGIN_REQUIRED_REFRESH_STATUSES.has(error.status)) {
+      shouldMaintainConnection = false;
+      useAnonymousChatStore.getState().setConnectionStatus("disconnected");
+      redirectToLogin();
+      return;
+    }
+
+    scheduleBackoffReconnect();
+    return;
+  }
+
+  // 갱신을 기다리는 동안 연결이 종료되거나 다른 경로로 새 연결이 시작됐으면 중복 연결하지 않음
+  if (closedLifecycleVersion !== lifecycleVersion || !shouldMaintainConnection) return;
+
+  activateClient();
+}
+
 async function recoverClosedConnection(socketClient: Client, closedLifecycleVersion: number) {
   const stompError = pendingStompError;
   const shouldReconnectImmediately = shouldReconnectImmediatelyAfterClose;
@@ -228,6 +269,11 @@ async function recoverClosedConnection(socketClient: Client, closedLifecycleVers
   }
 
   if (!stompError) {
+    if (shouldRefreshTokenBeforeReconnect()) {
+      await reconnectAfterTokenRefresh(closedLifecycleVersion);
+      return;
+    }
+
     if (shouldReconnectImmediately) {
       activateClient();
       return;
@@ -418,6 +464,8 @@ export async function closeAnonymousChatSocket() {
   shouldMaintainConnection = false;
   pendingStompError = null;
   shouldReconnectImmediatelyAfterClose = false;
+  hasConnectedInCurrentAttempt = false;
+  hasRefreshedTokenInFailureStreak = false;
   reconnectAttempt = 0;
   clearPendingReconnect();
 
