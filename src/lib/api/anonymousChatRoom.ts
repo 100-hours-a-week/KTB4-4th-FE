@@ -87,6 +87,8 @@ interface AnonymousChatRoomErrorResponse {
 
 interface AnonymousChatMessageResponseItem {
   messageId: number;
+  // 내가 보낸 메시지에만 값이 있고 상대 메시지는 null
+  clientMessageId?: string | null;
   sender: "ME" | "OTHER";
   content: string;
   unreadCount: number;
@@ -116,6 +118,24 @@ interface GetAnonymousChatRoomMessagesParams {
   cursor?: string;
   size?: number;
   signal?: AbortSignal;
+}
+
+interface GetAnonymousChatRoomMessagesAfterParams {
+  roomId: number;
+  afterMessageId: number;
+  size?: number;
+  signal?: AbortSignal;
+}
+
+export interface AnonymousChatRoomMessagesAfter {
+  roomStatus: AnonymousChatRoomStatus;
+  endedReason: AnonymousChatRoomEndedReason | null;
+  endedAt: string | null;
+  // 오래된 순(과거 → 최신)
+  messages: AnonymousChatMessage[];
+  hasNext: boolean;
+  // 다음 페이지 요청에 쓸 기준 ID, 받은 메시지가 없으면 요청한 afterMessageId
+  lastMessageId: number;
 }
 
 interface MarkAnonymousChatMessagesReadParams {
@@ -216,14 +236,30 @@ export async function getAnonymousChatRoomInfo({
   };
 }
 
-export async function getAnonymousChatRoomMessages({
+// 서버 메시지 항목을 화면용 메시지로 변환하며 clientMessageId가 없으면 생략함
+function toAnonymousChatMessage(message: AnonymousChatMessageResponseItem): AnonymousChatMessage {
+  return {
+    messageId: message.messageId,
+    ...(message.clientMessageId ? { clientMessageId: message.clientMessageId } : {}),
+    content: message.content,
+    isMine: message.sender === "ME",
+    unreadCount: message.unreadCount,
+    sentAt: message.sentAt,
+  };
+}
+
+// 메시지 조회 공통 요청: 입력값 검사, 요청, 에러 변환 후 서버 응답 반환
+async function requestAnonymousChatRoomMessages({
   roomId,
-  cursor,
-  size = DEFAULT_MESSAGE_PAGE_SIZE,
+  size,
+  searchParams,
   signal,
-}: GetAnonymousChatRoomMessagesParams): Promise<
-  AnonymousChatRoomMessages & { targetName: string | null }
-> {
+}: {
+  roomId: number;
+  size: number;
+  searchParams: URLSearchParams;
+  signal?: AbortSignal;
+}): Promise<AnonymousChatRoomMessagesResponse> {
   if (!Number.isSafeInteger(roomId) || roomId <= 0) {
     throw new ApiRequestError(ANONYMOUS_CHAT_ROOM_ERROR_MESSAGES[400] as string, 400);
   }
@@ -232,11 +268,7 @@ export async function getAnonymousChatRoomMessages({
     throw new ApiRequestError(ANONYMOUS_CHAT_ROOM_ERROR_MESSAGES[422] as string, 422);
   }
 
-  const searchParams = new URLSearchParams({ size: String(size) });
-
-  if (cursor) {
-    searchParams.set("cursor", cursor);
-  }
+  searchParams.set("size", String(size));
 
   const response = await apiFetch(
     `${API_ENDPOINTS.anonymousChats.messages(roomId)}?${searchParams.toString()}`,
@@ -261,8 +293,29 @@ export async function getAnonymousChatRoomMessages({
     );
   }
 
-  const { data, nextCursor, hasNext } =
-    (await response.json()) as AnonymousChatRoomMessagesResponse;
+  return (await response.json()) as AnonymousChatRoomMessagesResponse;
+}
+
+export async function getAnonymousChatRoomMessages({
+  roomId,
+  cursor,
+  size = DEFAULT_MESSAGE_PAGE_SIZE,
+  signal,
+}: GetAnonymousChatRoomMessagesParams): Promise<
+  AnonymousChatRoomMessages & { targetName: string | null }
+> {
+  const searchParams = new URLSearchParams();
+
+  if (cursor) {
+    searchParams.set("cursor", cursor);
+  }
+
+  const { data, nextCursor, hasNext } = await requestAnonymousChatRoomMessages({
+    roomId,
+    size,
+    searchParams,
+    signal,
+  });
 
   return {
     targetName: data.targetName,
@@ -270,17 +323,42 @@ export async function getAnonymousChatRoomMessages({
     endedReason: data.endedReason,
     endedAt: data.endedAt,
     // 서버는 최신순으로 반환하고 화면은 과거에서 최신 방향으로 표시함
-    messages: data.items
-      .map((message) => ({
-        messageId: message.messageId,
-        content: message.content,
-        isMine: message.sender === "ME",
-        unreadCount: message.unreadCount,
-        sentAt: message.sentAt,
-      }))
-      .reverse(),
+    messages: data.items.map(toAnonymousChatMessage).reverse(),
     nextCursor,
     hasNext,
+  };
+}
+
+// 지정한 메시지 이후의 메시지를 오래된 순으로 한 페이지 조회함 (재연결 후 놓친 메시지 복구용)
+export async function getAnonymousChatRoomMessagesAfter({
+  roomId,
+  afterMessageId,
+  size = MAX_MESSAGE_PAGE_SIZE,
+  signal,
+}: GetAnonymousChatRoomMessagesAfterParams): Promise<AnonymousChatRoomMessagesAfter> {
+  if (!Number.isSafeInteger(afterMessageId) || afterMessageId <= 0) {
+    throw new ApiRequestError(ANONYMOUS_CHAT_ROOM_ERROR_MESSAGES[422] as string, 422);
+  }
+
+  const searchParams = new URLSearchParams({ afterMessageId: String(afterMessageId) });
+
+  const { data, hasNext } = await requestAnonymousChatRoomMessages({
+    roomId,
+    size,
+    searchParams,
+    signal,
+  });
+
+  // 서버가 이미 오래된 순으로 반환하므로 뒤집지 않음
+  const messages = data.items.map(toAnonymousChatMessage);
+
+  return {
+    roomStatus: data.roomStatus,
+    endedReason: data.endedReason,
+    endedAt: data.endedAt,
+    messages,
+    hasNext,
+    lastMessageId: messages.at(-1)?.messageId ?? afterMessageId,
   };
 }
 
