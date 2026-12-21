@@ -15,10 +15,26 @@ export default defineConfig({
     ignoreHTTPSErrors: true,
     screenshot: "only-on-failure",
     trace: "retain-on-failure",
+    launchOptions: {
+      // 테스트 방문이 실제 방문자 통계에 섞이지 않도록 Google Analytics 스크립트를 불러오지 않음
+      args: ["--host-resolver-rules=MAP www.googletagmanager.com ~NOTFOUND"],
+    },
   },
   projects: [
     {
+      name: "login",
+      testMatch: "auth.setup.ts",
+      // 실패 기록에 비밀번호가 남지 않도록 화면과 요청을 저장하지 않음
+      use: {
+        ...devices["Desktop Chrome"],
+        channel: "chrome",
+        screenshot: "off",
+        trace: "off",
+      },
+    },
+    {
       name: "chrome",
+      dependencies: ["login"],
       use: { ...devices["Desktop Chrome"], channel: "chrome" },
     },
   ],
