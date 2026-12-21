@@ -1,6 +1,7 @@
 // 테스트 계정 두 개로 로그인하고 로그인 상태를 저장하는 사전 준비
 import { expect, test as setup, type Page } from "@playwright/test";
 
+import { stubNotificationStream } from "./support/notificationStream";
 import { getAuthStatePath, getTestAccount, type TestUser } from "./support/testAccounts";
 
 const TEST_USERS: TestUser[] = ["A", "B"];
@@ -32,6 +33,8 @@ async function logIn(page: Page, user: TestUser) {
 
 for (const user of TEST_USERS) {
   setup(`계정 ${user}로 로그인한다`, async ({ page }) => {
+    await stubNotificationStream(page.context());
+
     try {
       await logIn(page, user);
     } catch (error) {

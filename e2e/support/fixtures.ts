@@ -2,6 +2,7 @@
 import { test as base, type Browser, type Page } from "@playwright/test";
 
 import { recordChatConnection } from "./chatConnection";
+import { stubNotificationStream } from "./notificationStream";
 import { getAuthStatePath, type TestUser } from "./testAccounts";
 
 type ChatFixtures = {
@@ -18,6 +19,7 @@ async function withUserPage(
   const context = await browser.newContext({ storageState: authStatePath });
 
   await recordChatConnection(context);
+  await stubNotificationStream(context);
   await provide(await context.newPage());
 
   // 앱이 토큰을 갱신하면 이전 토큰은 무효가 되므로 다음 테스트가 최신 로그인 상태를 이어받도록 저장함
