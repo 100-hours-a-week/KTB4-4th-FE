@@ -223,6 +223,36 @@ describe("놓친 메시지 조회", () => {
     expect(getStoredMessageIds()).toEqual(createMessageIds(10, 510));
   });
 
+  it("응답을 기다리는 동안 방 목록을 새로 불러오기 시작하면 이전 구간을 섞지 않음", async () => {
+    const requests = mockMessageServer(createMessageIds(1, 200));
+    storeMessages([10]);
+    const { onRecovered } = renderRecovery();
+
+    emitConnected(true);
+    // 방 화면에서 다시 시도를 눌러 최신 페이지로 새로 시작한 상황
+    useAnonymousChatStore.getState().finishRoomRecovery(ROOM_ID);
+    await waitFor(() => expect(requests).toHaveLength(1));
+    await waitForPossibleRequest();
+
+    expect(requests).toHaveLength(1);
+    expect(getStoredMessageIds()).toEqual([10]);
+    expect(onRecovered).not.toHaveBeenCalled();
+  });
+
+  it("이전 재연결에서 10페이지를 받았어도 다음 재연결에서 다시 이어서 조회함", async () => {
+    const requests = mockMessageServer(createMessageIds(1, 510));
+    storeMessages([10]);
+    const { onRecovered } = renderRecovery();
+
+    emitConnected(true);
+    await waitFor(() => expect(onRecovered).toHaveBeenCalledTimes(10));
+    emitConnected(true);
+    await waitFor(() => expect(onRecovered).toHaveBeenCalledTimes(11));
+
+    expect(requests.at(-1)).toBe("?afterMessageId=510&size=50");
+    expect(getStoredMessageIds()).toEqual(createMessageIds(10, 510));
+  });
+
   it("10페이지를 넘으면 최신 페이지로 목록과 이전 메시지 조회 기준을 교체함", async () => {
     const requests = mockMessageServer(createMessageIds(1, 511));
     storeMessages([10]);
@@ -235,6 +265,7 @@ describe("놓친 메시지 조회", () => {
     expect(requests).toHaveLength(11);
     expect(requests.at(-1)).toBe("?size=20");
     expect(getStoredMessageIds()).toEqual(createMessageIds(492, 511));
+    expect(useAnonymousChatStore.getState().recoveryAfterMessageIdByRoomId).toEqual({});
     expect(useAnonymousChatStore.getState().roomsById[ROOM_ID]).toMatchObject({
       nextCursor: "cursor-492",
       hasNext: true,
@@ -414,6 +445,112 @@ describe("조회 실패 처리", () => {
     await expectNoRetry(requests, 1);
     expect(mocks.router.replace.mock.calls).toEqual([["/onboarding"]]);
     expect(mocks.toast.showToast).not.toHaveBeenCalled();
+  });
+
+  // 복구에 실패한 상태에서 실시간 메시지를 받은 뒤 서버가 정상으로 돌아오고 다시 연결됨
+  function receiveMessageAndReconnect(messageId: number) {
+    const { content, unreadCount, sentAt } = createResponseItem(messageId);
+
+    useAnonymousChatStore.getState().applyRealtimeMessage({
+      roomId: ROOM_ID,
+      messageId,
+      content,
+      isMine: false,
+      unreadCount,
+      sentAt,
+    });
+    emitConnected(true);
+  }
+
+  it("재시도 대기 중 새 메시지를 받고 다시 연결돼도 처음 기준부터 조회함", async () => {
+    const requests = mockMessageServer(createMessageIds(1, 50), {
+      getFailure: (requestNumber) =>
+        requestNumber === 1 ? createErrorResponse(503, "일시적인 오류입니다.") : undefined,
+    });
+    storeMessages([10]);
+    const { onRecovered } = renderRecovery();
+
+    emitConnected(true);
+    await waitUntil(() => requests.length === 1);
+    await settleRequests();
+    receiveMessageAndReconnect(50);
+    await waitUntil(() => onRecovered.mock.calls.length > 0);
+
+    expect(requests.at(-1)).toBe("?afterMessageId=10&size=50");
+    expect(getStoredMessageIds()).toEqual(createMessageIds(10, 50));
+  });
+
+  it("재시도가 모두 실패한 뒤 새 메시지를 받고 다시 연결돼도 처음 기준부터 조회함", async () => {
+    const requests = mockMessageServer(createMessageIds(1, 50), {
+      getFailure: (requestNumber) =>
+        requestNumber <= 4 ? createErrorResponse(503, "일시적인 오류입니다.") : undefined,
+    });
+    storeMessages([10]);
+    const { onRecovered } = renderRecovery();
+
+    emitConnected(true);
+    await expectRetryAfter(requests, 1, 1_000);
+    await expectRetryAfter(requests, 2, 2_000);
+    await expectRetryAfter(requests, 3, 4_000);
+    await waitUntil(() => mocks.toast.showToast.mock.calls.length === 1);
+    receiveMessageAndReconnect(50);
+    await waitUntil(() => onRecovered.mock.calls.length > 0);
+
+    expect(requests.at(-1)).toBe("?afterMessageId=10&size=50");
+    expect(getStoredMessageIds()).toEqual(createMessageIds(10, 50));
+  });
+
+  it("일부 페이지를 받은 뒤 실패하면 다음 재연결에서 받은 곳 이후부터 조회함", async () => {
+    const requests = mockMessageServer(createMessageIds(1, 130), {
+      getFailure: (requestNumber) =>
+        requestNumber === 2 ? createErrorResponse(503, "일시적인 오류입니다.") : undefined,
+    });
+    storeMessages([10]);
+    const { onRecovered } = renderRecovery();
+
+    emitConnected(true);
+    await waitUntil(() => requests.length === 2);
+    await settleRequests();
+    receiveMessageAndReconnect(130);
+    await waitUntil(() => onRecovered.mock.calls.length === 3);
+
+    expect(requests).toEqual([
+      "?afterMessageId=10&size=50",
+      "?afterMessageId=60&size=50",
+      "?afterMessageId=60&size=50",
+      "?afterMessageId=110&size=50",
+    ]);
+    expect(getStoredMessageIds()).toEqual(createMessageIds(10, 130));
+  });
+
+  it("저장된 메시지 없이 실패한 복구는 새 메시지를 받아도 최신 페이지로 교체함", async () => {
+    const requests = mockMessageServer(createMessageIds(1, 50), {
+      getFailure: (requestNumber) =>
+        requestNumber === 1 ? createErrorResponse(503, "일시적인 오류입니다.") : undefined,
+    });
+    const { onRecovered } = renderRecovery();
+
+    emitConnected(true);
+    await waitUntil(() => requests.length === 1);
+    await settleRequests();
+    receiveMessageAndReconnect(50);
+    await waitUntil(() => onRecovered.mock.calls.length > 0);
+
+    expect(requests).toEqual(["?size=20", "?size=20"]);
+    expect(getStoredMessageIds()).toEqual(createMessageIds(31, 50));
+  });
+
+  it("복구가 끝난 뒤 다시 연결되면 새로 받은 마지막 메시지부터 조회함", async () => {
+    const requests = mockMessageServer(createMessageIds(1, 50));
+    storeMessages([48]);
+    const { onRecovered } = renderRecovery();
+
+    emitConnected(true);
+    await waitUntil(() => onRecovered.mock.calls.length === 1);
+    receiveMessageAndReconnect(51);
+    await waitUntil(() => onRecovered.mock.calls.length === 2);
+
+    expect(requests).toEqual(["?afterMessageId=48&size=50", "?afterMessageId=51&size=50"]);
   });
 
   it("재시도를 기다리는 중 화면을 나가면 더 이상 조회하지 않음", async () => {
