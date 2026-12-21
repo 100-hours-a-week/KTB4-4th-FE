@@ -21,7 +21,7 @@ import type {
 } from "@/lib/websocket/anonymousChatProtocol";
 import type { AnonymousChatProfile } from "@/types/anonymousChatProfile";
 
-// reset: 기존 목록을 버리고 받은 페이지로 교체 (놓친 메시지가 너무 많아 빈 구간이 생길 때 사용)
+// reset: 받은 페이지보다 오래된 기존 목록을 버리고 교체 (중간에 빈 구간이 생기지 않게 할 때 사용)
 type MessageMergePosition = "replace" | "prepend" | "append" | "reset";
 type ChatListMergeMode = "replace" | "refresh" | "append";
 
@@ -77,6 +77,8 @@ interface AnonymousChatState {
   listPaginationByType: Record<AnonymousChatType, AnonymousChatListPagination>;
   messagesById: Record<number, AnonymousChatMessageEntity>;
   messageIdsByRoomId: Record<number, number[]>;
+  // 놓친 메시지 복구가 끝나지 않은 방의 조회 기준 ID, 저장된 메시지 없이 시작했으면 null이고 복구가 끝나면 삭제함
+  recoveryAfterMessageIdByRoomId: Record<number, number | null>;
   totalUnreadCount: number;
   activeRoomId: number | null;
   // 대화방에서 목록으로 돌아올 때 복원할 마지막 선택 탭
@@ -96,6 +98,9 @@ interface AnonymousChatState {
     page: AnonymousChatRoomMessages,
     position?: MessageMergePosition,
   ) => void;
+  startRoomRecovery: (roomId: number) => void;
+  advanceRoomRecovery: (roomId: number, afterMessageId: number) => void;
+  finishRoomRecovery: (roomId: number) => void;
   upsertMessage: (roomId: number, message: AnonymousChatMessage) => void;
   applyRealtimeMessage: (
     message: AnonymousChatMessageEntity,
@@ -125,6 +130,7 @@ function createInitialState() {
     listPaginationByType: createInitialPagination(),
     messagesById: {},
     messageIdsByRoomId: {},
+    recoveryAfterMessageIdByRoomId: {},
     totalUnreadCount: 0,
     activeRoomId: null,
     lastSelectedType: null,
@@ -151,7 +157,11 @@ function appendUniqueIds(currentIds: number[], nextIds: number[]) {
 
 function mergeMessageIds(currentIds: number[], nextIds: number[], position: MessageMergePosition) {
   if (position === "reset") {
-    return appendUniqueIds([], nextIds).sort((left, right) => left - right);
+    // 응답을 기다리는 동안 도착한 실시간 메시지는 받은 페이지에 없을 수 있으므로 유지함
+    const lastNextId = Math.max(...nextIds);
+    const newerIds = currentIds.filter((id) => id > lastNextId);
+
+    return appendUniqueIds(nextIds, newerIds).sort((left, right) => left - right);
   }
 
   if (position === "prepend") {
@@ -309,6 +319,43 @@ export const useAnonymousChatStore = create<AnonymousChatState>((set) => ({
           [roomId]: mergeMessageIds(currentMessageIds, nextMessageIds, position),
         },
       };
+    }),
+
+  // 이전 복구가 끝나지 않았으면 그 사이 받은 실시간 메시지로 기준이 앞서가지 않도록 기존 기준을 유지함
+  startRoomRecovery: (roomId) =>
+    set((state) => {
+      if (state.recoveryAfterMessageIdByRoomId[roomId] !== undefined) return state;
+
+      return {
+        recoveryAfterMessageIdByRoomId: {
+          ...state.recoveryAfterMessageIdByRoomId,
+          [roomId]: state.messageIdsByRoomId[roomId]?.at(-1) ?? null,
+        },
+      };
+    }),
+
+  // 받은 페이지 다음부터 이어서 조회하도록 진행 중인 복구의 기준을 옮김
+  advanceRoomRecovery: (roomId, afterMessageId) =>
+    set((state) => {
+      if (state.recoveryAfterMessageIdByRoomId[roomId] === undefined) return state;
+
+      return {
+        recoveryAfterMessageIdByRoomId: {
+          ...state.recoveryAfterMessageIdByRoomId,
+          [roomId]: afterMessageId,
+        },
+      };
+    }),
+
+  finishRoomRecovery: (roomId) =>
+    set((state) => {
+      if (state.recoveryAfterMessageIdByRoomId[roomId] === undefined) return state;
+
+      const recoveryAfterMessageIdByRoomId = { ...state.recoveryAfterMessageIdByRoomId };
+
+      delete recoveryAfterMessageIdByRoomId[roomId];
+
+      return { recoveryAfterMessageIdByRoomId };
     }),
 
   upsertMessage: (roomId, message) =>
@@ -490,12 +537,14 @@ export const useAnonymousChatStore = create<AnonymousChatState>((set) => ({
       const roomsById = { ...state.roomsById };
       const messagesById = { ...state.messagesById };
       const messageIdsByRoomId = { ...state.messageIdsByRoomId };
+      const recoveryAfterMessageIdByRoomId = { ...state.recoveryAfterMessageIdByRoomId };
 
       delete roomsById[roomId];
       (messageIdsByRoomId[roomId] ?? []).forEach((messageId) => {
         delete messagesById[messageId];
       });
       delete messageIdsByRoomId[roomId];
+      delete recoveryAfterMessageIdByRoomId[roomId];
 
       const chatIdsByType = {
         SENT: state.chatIdsByType.SENT.filter((id) => id !== roomId),
@@ -507,6 +556,7 @@ export const useAnonymousChatStore = create<AnonymousChatState>((set) => ({
         chatIdsByType,
         messagesById,
         messageIdsByRoomId,
+        recoveryAfterMessageIdByRoomId,
         totalUnreadCount: calculateTotalUnreadCount(roomsById),
         activeRoomId: state.activeRoomId === roomId ? null : state.activeRoomId,
       };

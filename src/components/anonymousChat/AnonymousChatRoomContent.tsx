@@ -247,6 +247,10 @@ export default function AnonymousChatRoomContent({ chatId }: AnonymousChatRoomCo
     const requestController = new AbortController();
     let isActive = true;
 
+    // 목록을 새로 불러오므로 이전에 끝내지 못한 복구 기준을 지움
+    // 응답을 받은 뒤에 지우면 기다리는 동안 재연결로 새로 시작한 복구까지 지워지므로 요청 전에 처리함
+    useAnonymousChatStore.getState().finishRoomRecovery(chatId);
+
     Promise.all([
       getAnonymousChatRoomInfo({ roomId: chatId, signal: requestController.signal }),
       getAnonymousChatRoomMessages({ roomId: chatId, signal: requestController.signal }),
@@ -257,7 +261,8 @@ export default function AnonymousChatRoomContent({ chatId }: AnonymousChatRoomCo
           const store = useAnonymousChatStore.getState();
 
           store.mergeRoomInfo(roomInfo);
-          store.mergeRoomMessages(chatId, messageHistory);
+          // 이전에 받아 둔 메시지와 최신 페이지 사이에 받지 못한 메시지가 있을 수 있어 합치지 않고 교체함
+          store.mergeRoomMessages(chatId, messageHistory, "reset");
 
           setRoomState({
             status: "loaded",

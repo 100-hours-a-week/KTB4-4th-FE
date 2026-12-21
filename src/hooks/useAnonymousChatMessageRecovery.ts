@@ -92,12 +92,11 @@ export function useAnonymousChatMessageRecovery(
       }
     };
 
-    // 재연결 시점의 마지막 수신 ID부터 이어서 조회하며, 재시도 시에도 받은 페이지 이후부터 계속함
-    let afterMessageId: number | null = null;
+    // 이번 재연결에서 받은 페이지 수, 조회 기준 ID는 복구가 끝날 때까지 스토어에 유지함
     let recoveredPageCount = 0;
 
-    const getLastStoredMessageId = () =>
-      useAnonymousChatStore.getState().messageIdsByRoomId[chatId]?.at(-1) ?? null;
+    const getRecoveryAfterMessageId = () =>
+      useAnonymousChatStore.getState().recoveryAfterMessageIdByRoomId[chatId];
 
     // 기준 ID가 없거나 놓친 메시지가 상한을 넘으면 최신 페이지로 목록을 교체함
     const replaceWithLatestMessages = async (version: number, signal: AbortSignal) => {
@@ -108,7 +107,10 @@ export function useAnonymousChatMessageRecovery(
 
       if (version !== recoveryVersion) return;
 
-      useAnonymousChatStore.getState().mergeRoomMessages(chatId, messagePage, "reset");
+      const store = useAnonymousChatStore.getState();
+
+      store.mergeRoomMessages(chatId, messagePage, "reset");
+      store.finishRoomRecovery(chatId);
       confirmRecoveredOwnMessages(messagePage.messages);
 
       notifyRecovered({
@@ -125,12 +127,14 @@ export function useAnonymousChatMessageRecovery(
       requestController = currentRequestController;
 
       try {
-        if (afterMessageId === null) {
-          await replaceWithLatestMessages(version, currentRequestController.signal);
-          return;
-        }
-
         while (recoveredPageCount < MAX_MISSED_MESSAGE_PAGES) {
+          const afterMessageId = getRecoveryAfterMessageId();
+
+          // 기준이 지워졌으면 다른 곳에서 이미 최신 목록으로 교체해 복구할 구간이 없음
+          if (afterMessageId === undefined) return;
+          // 저장된 메시지 없이 시작한 복구는 이어서 조회할 기준이 없으므로 최신 페이지로 교체함
+          if (afterMessageId === null) break;
+
           const page = await getAnonymousChatRoomMessagesAfter({
             roomId: chatId,
             afterMessageId,
@@ -138,14 +142,22 @@ export function useAnonymousChatMessageRecovery(
           });
 
           if (version !== recoveryVersion) return;
+          // 응답을 기다리는 동안 방 목록을 새로 불러오기 시작했으면 이전 구간의 메시지를 섞지 않음
+          if (getRecoveryAfterMessageId() !== afterMessageId) return;
 
           recoveredPageCount += 1;
-          afterMessageId = page.lastMessageId;
+
+          const store = useAnonymousChatStore.getState();
 
           // append는 기존 페이지 정보(nextCursor·hasNext)를 유지하므로 값은 사용되지 않음
-          useAnonymousChatStore
-            .getState()
-            .mergeRoomMessages(chatId, { ...page, nextCursor: null }, "append");
+          store.mergeRoomMessages(chatId, { ...page, nextCursor: null }, "append");
+
+          if (page.hasNext) {
+            store.advanceRoomRecovery(chatId, page.lastMessageId);
+          } else {
+            store.finishRoomRecovery(chatId);
+          }
+
           confirmRecoveredOwnMessages(page.messages);
 
           notifyRecovered({
@@ -204,7 +216,7 @@ export function useAnonymousChatMessageRecovery(
 
         recoveryVersion += 1;
         clearRecovery();
-        afterMessageId = getLastStoredMessageId();
+        useAnonymousChatStore.getState().startRoomRecovery(chatId);
         recoveredPageCount = 0;
         void recoverMessages(recoveryVersion, 0);
       },
