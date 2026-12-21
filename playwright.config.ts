@@ -8,6 +8,8 @@ export default defineConfig({
   // 모든 시나리오가 같은 대화방을 쓰므로 메시지가 섞이지 않도록 하나씩 실행함
   fullyParallel: false,
   workers: 1,
+  // 앱이 스스로 다시 연결할 때까지 기다리는 시나리오가 있어 기본값(30초)보다 길게 둠
+  timeout: 120_000,
   reporter: "list",
   use: {
     baseURL: APP_URL,

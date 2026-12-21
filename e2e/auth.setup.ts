@@ -4,7 +4,7 @@ import { expect, test as setup, type Page } from "@playwright/test";
 import { getAuthStatePath, getTestAccount, type TestUser } from "./support/testAccounts";
 
 const TEST_USERS: TestUser[] = ["A", "B"];
-// 테스트 전체 제한 시간(30초)보다 짧게 두어 실패해도 비밀번호 입력칸을 비울 시간을 남김
+// 테스트 전체 제한 시간보다 짧게 두어 실패해도 비밀번호 입력칸을 비울 시간을 남김
 const LOGIN_TIMEOUT_MS = 10_000;
 
 async function logIn(page: Page, user: TestUser) {
