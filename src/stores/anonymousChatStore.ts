@@ -21,7 +21,8 @@ import type {
 } from "@/lib/websocket/anonymousChatProtocol";
 import type { AnonymousChatProfile } from "@/types/anonymousChatProfile";
 
-type MessageMergePosition = "replace" | "prepend" | "append";
+// reset: 기존 목록을 버리고 받은 페이지로 교체 (놓친 메시지가 너무 많아 빈 구간이 생길 때 사용)
+type MessageMergePosition = "replace" | "prepend" | "append" | "reset";
 type ChatListMergeMode = "replace" | "refresh" | "append";
 
 export interface AnonymousChatProductEntity {
@@ -149,13 +150,16 @@ function appendUniqueIds(currentIds: number[], nextIds: number[]) {
 }
 
 function mergeMessageIds(currentIds: number[], nextIds: number[], position: MessageMergePosition) {
-  if (position === "replace") {
-    return appendUniqueIds(currentIds, nextIds).sort((left, right) => left - right);
+  if (position === "reset") {
+    return appendUniqueIds([], nextIds).sort((left, right) => left - right);
   }
 
-  return position === "prepend"
-    ? appendUniqueIds(nextIds, currentIds)
-    : appendUniqueIds(currentIds, nextIds);
+  if (position === "prepend") {
+    return appendUniqueIds(nextIds, currentIds);
+  }
+
+  // 재연결 복구 중 실시간 메시지가 먼저 들어와도 messageId 순서를 유지하도록 정렬함
+  return appendUniqueIds(currentIds, nextIds).sort((left, right) => left - right);
 }
 
 function calculateTotalUnreadCount(roomsById: Record<number, AnonymousChatRoomEntity>) {
