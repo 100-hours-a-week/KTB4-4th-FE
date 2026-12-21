@@ -361,18 +361,26 @@ npm run format:check   # Prettier 포맷 검사
 npx next typegen       # 라우트 타입 생성 (type-check 전에 필요)
 npm run type-check     # TypeScript 타입 검사
 npm run lint           # ESLint 검사
+npm run test:unit      # Vitest 단위 테스트
+npm test               # Node 내장 테스트 (*.test.mjs)
 npm run build          # 프로덕션 빌드
+npm run test:e2e       # Playwright E2E 테스트 (로컬 백엔드 필요)
 ```
 
-| 종류         | 대상                                                           |
-| ------------ | -------------------------------------------------------------- |
-| Format       | 저장소 전체 파일의 Prettier 규칙 준수 (`.prettierignore` 제외) |
-| Type         | 라우트 타입을 포함한 TypeScript strict 타입 검사               |
-| Lint         | ESLint 규칙과 사용하지 않는 import 검사                        |
-| Build        | Next.js 프로덕션 빌드 성공 여부                                |
-| Docker Build | `dev` 대상 PR에서 배포 이미지 빌드 성공 여부                   |
+| 종류         | 대상                                                                         |
+| ------------ | ---------------------------------------------------------------------------- |
+| Format       | 저장소 전체 파일의 Prettier 규칙 준수 (`.prettierignore` 제외)               |
+| Type         | 라우트 타입을 포함한 TypeScript strict 타입 검사                             |
+| Lint         | ESLint 규칙과 사용하지 않는 import 검사                                      |
+| Unit Test    | 익명대화 메시지 병합·복구·재입장 로직                                        |
+| Node Test    | AI 대화방 상태 전환 로직 (로컬에서만 실행)                                   |
+| E2E Test     | 실제 백엔드·WebSocket을 사용한 익명대화 송수신·복구·재입장 (로컬에서만 실행) |
+| Build        | Next.js 프로덕션 빌드 성공 여부                                              |
+| Docker Build | `dev` 대상 PR에서 배포 이미지 빌드 성공 여부                                 |
 
-PR은 [`Frontend CI`](./.github/workflows/frontend-ci.yml)의 Format·Type·Lint·Build 검사를 모두 통과해야 하며, `dev` 대상 PR은 Docker 빌드 검사도 통과해야 합니다. 자동화 테스트 코드는 아직 없습니다.
+PR은 [`Frontend CI`](./.github/workflows/frontend-ci.yml)의 Format·Type·Lint·Unit Test·Build 검사를 모두 통과해야 하며, `dev` 대상 PR은 Docker 빌드 검사도 통과해야 합니다.
+
+E2E 테스트의 준비와 실행 방법은 [익명대화 E2E 테스트 문서](./e2e/README.md)를 참고합니다.
 
 ## 배포
 
