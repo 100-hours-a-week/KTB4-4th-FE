@@ -88,7 +88,8 @@ function createDisplayMessages(
         isMine: true,
         unreadCount: 0,
         sentAt: message.sentAt,
-        deliveryStatus: message.status,
+        // 다시 연결되면 자동으로 보내므로 대기 중인 메시지도 전송 중으로 표시함
+        deliveryStatus: message.status === "QUEUED" ? "SENDING" : message.status,
         isRetrying: message.isRetrying,
         failure: message.failure,
       })),

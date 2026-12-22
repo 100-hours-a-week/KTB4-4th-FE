@@ -9,7 +9,10 @@ import {
   startAnonymousChatEventDispatch,
   stopAnonymousChatEventDispatch,
 } from "@/lib/websocket/anonymousChatEvents";
-import { resetAnonymousChatMessageDelivery } from "@/lib/websocket/anonymousChatMessageDelivery";
+import {
+  startAnonymousChatMessageDelivery,
+  stopAnonymousChatMessageDelivery,
+} from "@/lib/websocket/anonymousChatMessageDelivery";
 import {
   closeAnonymousChatSocket,
   openAnonymousChatSocket,
@@ -40,6 +43,7 @@ export default function AnonymousChatSocketInitializer() {
     const requestController = new AbortController();
 
     startAnonymousChatEventDispatch();
+    startAnonymousChatMessageDelivery();
     openAnonymousChatSocket();
     window.addEventListener("online", handleOnline);
     document.addEventListener("visibilitychange", handleVisibilityChange);
@@ -55,7 +59,7 @@ export default function AnonymousChatSocketInitializer() {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       requestController.abort();
       stopAnonymousChatEventDispatch();
-      resetAnonymousChatMessageDelivery();
+      stopAnonymousChatMessageDelivery();
       void closeAnonymousChatSocket();
     };
   }, []);
