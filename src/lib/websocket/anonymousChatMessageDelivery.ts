@@ -31,6 +31,10 @@ const RATE_LIMIT_CODE = "COMMON_TOO_MANY_REQUESTS";
 const DEFAULT_RATE_LIMIT_WAIT_SECONDS = 1;
 let removeSocketListener: (() => void) | null = null;
 let removeRoomStatusListener: (() => void) | null = null;
+// 열린 화면에서 재연결 시 놓친 메시지를 복구하는 대화방과, 그중 복구가 끝나기를 기다리는 대화방
+// 복구 결과로 방 종료나 이미 저장된 내 메시지를 먼저 확인한 뒤 대기 메시지를 보내기 위함
+const recoveringRoomIds = new Set<number>();
+const recoveryWaitingRoomIds = new Set<number>();
 const ROOM_ENDED_CODE = "ROOM_CLOSED";
 const ROOM_ENDED_MESSAGE = "종료된 대화방이라 보내지 못했어요.";
 
@@ -181,7 +185,13 @@ function queueUnconfirmedMessages() {
 // 앞선 메시지의 결과를 확인한 뒤 다음 대기 메시지를 보내 쓴 순서대로 저장되게 함
 // 서버가 받은 메시지를 순서대로 처리한다는 보장이 없어 한꺼번에 보내지 않음
 function sendNextQueuedMessage(roomId: number) {
-  if (!drainingRoomIds.has(roomId) || rateLimitTimeouts.has(roomId)) return;
+  if (
+    !drainingRoomIds.has(roomId) ||
+    rateLimitTimeouts.has(roomId) ||
+    recoveryWaitingRoomIds.has(roomId)
+  ) {
+    return;
+  }
 
   const { messagesByClientMessageId, clientMessageIdsByRoomId } =
     useAnonymousChatPendingMessageStore.getState();
@@ -201,7 +211,10 @@ function sendNextQueuedMessage(roomId: number) {
   publishPendingMessage(nextMessage.clientMessageId);
 }
 
-function sendQueuedMessagesOnConnected() {
+function sendQueuedMessagesOnConnected({ isReconnect }: { isReconnect: boolean }) {
+  // 복구 훅은 재연결 때만 조회하므로 첫 연결에서는 기다리지 않음
+  if (isReconnect) recoveringRoomIds.forEach((roomId) => recoveryWaitingRoomIds.add(roomId));
+
   const { messagesByClientMessageId, clientMessageIdsByRoomId } =
     useAnonymousChatPendingMessageStore.getState();
 
@@ -387,6 +400,23 @@ export function discardAnonymousChatRoomMessages(roomId: number) {
   pendingStore.removePendingMessagesByRoomId(roomId);
 }
 
+// 대화방 화면이 열려 있는 동안 재연결 후 복구가 끝날 때까지 그 방의 자동 전송을 미룸
+export function registerAnonymousChatRoomRecovery(roomId: number) {
+  recoveringRoomIds.add(roomId);
+
+  return () => {
+    recoveringRoomIds.delete(roomId);
+    completeAnonymousChatRoomRecovery(roomId);
+  };
+}
+
+// 복구가 성공했거나 재시도를 모두 실패한 뒤 미뤄 둔 대기 메시지 전송을 시작함
+export function completeAnonymousChatRoomRecovery(roomId: number) {
+  if (!recoveryWaitingRoomIds.delete(roomId)) return;
+
+  sendNextQueuedMessage(roomId);
+}
+
 export function startAnonymousChatMessageDelivery() {
   if (removeSocketListener) return;
 
@@ -405,6 +435,7 @@ export function stopAnonymousChatMessageDelivery() {
   removeRoomStatusListener?.();
   removeRoomStatusListener = null;
   drainingRoomIds.clear();
+  recoveryWaitingRoomIds.clear();
   rateLimitTimeouts.forEach((timeout) => clearTimeout(timeout));
   rateLimitTimeouts.clear();
   [responseTimeouts, queueTimeouts].forEach((timeouts) => {

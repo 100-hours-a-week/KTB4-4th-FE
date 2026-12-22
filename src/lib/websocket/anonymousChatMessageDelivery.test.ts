@@ -6,7 +6,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import AnonymousChatSocketInitializer from "@/components/layout/AnonymousChatSocketInitializer";
 import {
   confirmAnonymousChatMessage,
+  completeAnonymousChatRoomRecovery,
   discardAnonymousChatRoomMessages,
+  registerAnonymousChatRoomRecovery,
   retryAnonymousChatMessage,
   sendAnonymousChatMessage,
 } from "@/lib/websocket/anonymousChatMessageDelivery";
@@ -58,9 +60,9 @@ vi.mock("@/lib/websocket/anonymousChatSocket", async (importOriginal) => {
   };
 });
 
-function connect() {
+function connect(isReconnect = true) {
   mocks.isConnected = true;
-  mocks.socketListeners.forEach((listener) => listener.onConnected?.({ isReconnect: true }));
+  mocks.socketListeners.forEach((listener) => listener.onConnected?.({ isReconnect }));
 }
 
 function disconnect() {
@@ -500,5 +502,76 @@ describe("대화방 퇴장", () => {
     confirmByServer(otherIds[0]);
 
     expect(getPublishedContents()).toEqual(["방1 첫째", "방2 첫째", "방2 둘째"]);
+  });
+});
+
+describe("놓친 메시지 복구와의 순서", () => {
+  it("복구할 방은 다시 연결돼도 복구가 끝난 뒤에 대기 메시지를 보낸다", () => {
+    registerAnonymousChatRoomRecovery(ROOM_ID);
+    disconnect();
+    send("첫째");
+
+    connect();
+    expect(getPublishedContents()).toEqual([]);
+
+    completeAnonymousChatRoomRecovery(ROOM_ID);
+    expect(getPublishedContents()).toEqual(["첫째"]);
+  });
+
+  it("복구 중에 대화방이 끝난 것을 알게 되면 대기 메시지를 보내지 않는다", () => {
+    registerAnonymousChatRoomRecovery(ROOM_ID);
+    disconnect();
+    const id = send("첫째");
+
+    connect();
+    endRoomByFetchedStatus("ENDED");
+    completeAnonymousChatRoomRecovery(ROOM_ID);
+
+    expect(getPublishedContents()).toEqual([]);
+    expect(getPendingMessage(id).failure?.message).toBe(ROOM_ENDED_MESSAGE);
+  });
+
+  it("복구를 기다리는 동안 새로 쓴 메시지는 대기 메시지 뒤에 보낸다", () => {
+    registerAnonymousChatRoomRecovery(ROOM_ID);
+    disconnect();
+    const id = send("첫째");
+
+    connect();
+    send("새 메시지");
+    completeAnonymousChatRoomRecovery(ROOM_ID);
+    confirmByServer(id);
+
+    expect(getPublishedContents()).toEqual(["첫째", "새 메시지"]);
+  });
+
+  it("복구하지 않는 방은 기다리지 않고 바로 보낸다", () => {
+    registerAnonymousChatRoomRecovery(ROOM_ID);
+    disconnect();
+    send("방2 첫째", OTHER_ROOM_ID);
+
+    connect();
+
+    expect(getPublishedContents()).toEqual(["방2 첫째"]);
+  });
+
+  it("첫 연결에서는 복구하지 않으므로 기다리지 않는다", () => {
+    registerAnonymousChatRoomRecovery(ROOM_ID);
+    mocks.isConnected = false;
+    send("첫째");
+
+    connect(false);
+
+    expect(getPublishedContents()).toEqual(["첫째"]);
+  });
+
+  it("복구가 끝나기 전에 화면을 나가면 기다리지 않고 보낸다", () => {
+    const unregister = registerAnonymousChatRoomRecovery(ROOM_ID);
+    disconnect();
+    send("첫째");
+
+    connect();
+    unregister();
+
+    expect(getPublishedContents()).toEqual(["첫째"]);
   });
 });
