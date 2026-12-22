@@ -17,7 +17,7 @@ async function sendMessageWhileDisconnected(page: Page, content: string) {
     .getByRole("article", { name: "내 메시지" })
     .filter({ has: page.getByText(content, { exact: true }) });
 
-  await expect(message.getByText("전송 중")).toBeVisible();
+  await expect(message.getByText("연결되면 전송")).toBeVisible();
   await expect(message.getByRole("alert")).toHaveCount(0);
 }
 
@@ -40,7 +40,7 @@ test("끊긴 동안 보낸 메시지를 재연결 후 쓴 순서대로 한 번�
 
   await reconnectChat(userAPage);
   await expect(messagesOfUserB).toHaveText(queuedMessages);
-  await expect(userAPage.getByRole("log").getByText("전송 중")).toHaveCount(0);
+  await expect(userAPage.getByRole("log").getByText(/^(전송 중|연결되면 전송)$/)).toHaveCount(0);
   await expect(messagesOfUserA).toHaveText(queuedMessages);
 
   // 서버에 한 번씩만 저장됐는지 새로 불러와 확인함
