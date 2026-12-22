@@ -33,7 +33,10 @@ import {
   addAnonymousChatEventHandler,
   type AnonymousChatEvent,
 } from "@/lib/websocket/anonymousChatEvents";
-import { retryAnonymousChatMessage } from "@/lib/websocket/anonymousChatMessageDelivery";
+import {
+  discardAnonymousChatRoomMessages,
+  retryAnonymousChatMessage,
+} from "@/lib/websocket/anonymousChatMessageDelivery";
 import { useAnonymousChatPendingMessageStore } from "@/stores/anonymousChatPendingMessageStore";
 import { useAnonymousChatStore } from "@/stores/anonymousChatStore";
 
@@ -639,7 +642,7 @@ export default function AnonymousChatRoomContent({ chatId }: AnonymousChatRoomCo
     const listType = roomState.status === "loaded" ? roomState.room.type : "SENT";
 
     useAnonymousChatStore.getState().removeRoom(roomId);
-    useAnonymousChatPendingMessageStore.getState().removePendingMessagesByRoomId(roomId);
+    discardAnonymousChatRoomMessages(roomId);
     setOpenModal(null);
     showToast("채팅방을 나갔어요.");
     router.replace(getAnonymousChatListHref(listType));

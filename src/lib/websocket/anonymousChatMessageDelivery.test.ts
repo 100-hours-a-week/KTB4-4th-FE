@@ -1,4 +1,4 @@
-// 연결이 끊긴 동안 보내지 못한 익명대화 메시지의 대기와 자동 재전송 검증
+// 연결이 끊긴 동안 보내지 못한 익명대화 메시지의 대기·자동 재전송과 대화방 종료·퇴장 시 정리 검증
 import { render } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import AnonymousChatSocketInitializer from "@/components/layout/AnonymousChatSocketInitializer";
 import {
   confirmAnonymousChatMessage,
+  discardAnonymousChatRoomMessages,
   retryAnonymousChatMessage,
   sendAnonymousChatMessage,
 } from "@/lib/websocket/anonymousChatMessageDelivery";
@@ -352,5 +353,152 @@ describe("자동 전송 중 예외", () => {
 
     confirmByServer(ids[0]);
     expect(getPublishedContents()).toEqual(["첫째", "첫째", "둘째"]);
+  });
+});
+
+const ROOM_ENDED_MESSAGE = "종료된 대화방이라 보내지 못했어요.";
+
+// 실시간 종료 이벤트로 대화방이 끝남
+function endRoomByEvent(roomId = ROOM_ID) {
+  receiveEvent({
+    type: "ANONYMOUS_CHAT_ROOM_ENDED",
+    data: {
+      roomId,
+      roomStatus: "ENDED",
+      endedReason: "PARTNER_LEFT",
+      endedAt: new Date().toISOString(),
+    },
+  });
+}
+
+// 대화방을 열거나 놓친 메시지를 복구할 때 받은 방 상태로 종료를 알게 됨
+function endRoomByFetchedStatus(roomStatus: "ENDED" | "EXPIRED", roomId = ROOM_ID) {
+  useAnonymousChatStore.getState().mergeRoomMessages(roomId, {
+    roomStatus,
+    endedReason: roomStatus === "ENDED" ? "PARTNER_LEFT" : null,
+    endedAt: new Date().toISOString(),
+    messages: [],
+    nextCursor: null,
+    hasNext: false,
+  });
+}
+
+const roomEndCases = [
+  ["실시간 종료 이벤트", () => endRoomByEvent()],
+  ["조회한 방 상태 ENDED", () => endRoomByFetchedStatus("ENDED")],
+  ["조회한 방 상태 EXPIRED", () => endRoomByFetchedStatus("EXPIRED")],
+] as const;
+
+describe("대화방 종료", () => {
+  it.each(roomEndCases)(
+    "%s로 끝나면 대기 메시지를 재전송할 수 없는 실패로 바꾼다",
+    (_, endRoom) => {
+      disconnect();
+      const ids = [send("첫째"), send("둘째")];
+
+      endRoom();
+
+      ids.forEach((id) =>
+        expect(getPendingMessage(id)).toMatchObject({
+          status: "FAILED",
+          failure: { canRetry: false, message: ROOM_ENDED_MESSAGE },
+        }),
+      );
+    },
+  );
+
+  it("종료된 방의 대기 메시지는 다시 연결돼도 보내지 않는다", () => {
+    disconnect();
+    send("첫째");
+
+    endRoomByEvent();
+    connect();
+
+    expect(getPublishedContents()).toEqual([]);
+  });
+
+  it("자동 전송 중에 끝나면 남은 메시지를 보내지 않는다", () => {
+    disconnect();
+    const ids = [send("첫째"), send("둘째"), send("셋째")];
+
+    connect();
+    endRoomByEvent();
+    confirmByServer(ids[0]);
+
+    expect(getPublishedContents()).toEqual(["첫째"]);
+    expect(getPendingMessage(ids[1]).status).toBe("FAILED");
+    expect(getPendingMessage(ids[2]).status).toBe("FAILED");
+  });
+
+  it("서버 응답을 기다리던 메시지는 실패로 바꾸지 않고 응답을 기다린다", () => {
+    const id = send("첫째");
+
+    endRoomByEvent();
+    expect(getPendingMessage(id).status).toBe("SENDING");
+
+    confirmByServer(id);
+    expect(getPendingMessage(id)).toBeUndefined();
+  });
+
+  it("서버 응답을 기다리던 메시지가 응답 없이 10초가 지나면 재전송할 수 없는 실패로 바꾼다", () => {
+    const id = send("첫째");
+
+    endRoomByEvent();
+    vi.advanceTimersByTime(RESPONSE_TIMEOUT_MS);
+
+    expect(getPendingMessage(id)).toMatchObject({ status: "FAILED", failure: { canRetry: false } });
+  });
+
+  it("이미 실패한 메시지는 재전송할 수 없게 바꾼다", () => {
+    const id = send("첫째");
+
+    vi.advanceTimersByTime(RESPONSE_TIMEOUT_MS);
+    expect(getPendingMessage(id).failure?.canRetry).toBe(true);
+
+    endRoomByEvent();
+
+    expect(getPendingMessage(id).failure?.canRetry).toBe(false);
+    expect(() => retryAnonymousChatMessage(id)).toThrow();
+  });
+
+  it("다른 방의 대기 메시지는 그대로 둔다", () => {
+    disconnect();
+    const otherRoomId = send("방2 첫째", OTHER_ROOM_ID);
+
+    endRoomByEvent(ROOM_ID);
+    connect();
+
+    expect(getPendingMessage(otherRoomId).status).toBe("SENDING");
+    expect(getPublishedContents()).toEqual(["방2 첫째"]);
+  });
+});
+
+describe("대화방 퇴장", () => {
+  it("나간 방의 대기 메시지와 타이머를 모두 정리한다", () => {
+    disconnect();
+    send("첫째");
+    send("둘째");
+
+    discardAnonymousChatRoomMessages(ROOM_ID);
+
+    expect(useAnonymousChatPendingMessageStore.getState().clientMessageIdsByRoomId[ROOM_ID]).toBe(
+      undefined,
+    );
+    expect(vi.getTimerCount()).toBe(0);
+
+    connect();
+    expect(getPublishedContents()).toEqual([]);
+  });
+
+  it("자동 전송 중에 나가면 다른 방의 자동 전송은 계속한다", () => {
+    disconnect();
+    send("방1 첫째");
+    const otherIds = [send("방2 첫째", OTHER_ROOM_ID), send("방2 둘째", OTHER_ROOM_ID)];
+
+    connect();
+    discardAnonymousChatRoomMessages(ROOM_ID);
+    confirmByServer(otherIds[0]);
+
+    expect(getPublishedContents()).toEqual(["방1 첫째", "방2 첫째", "방2 둘째"]);
   });
 });

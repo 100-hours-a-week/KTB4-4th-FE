@@ -1,6 +1,7 @@
-// 익명대화 메시지의 신규 전송·재전송, 연결이 끊긴 동안의 대기와 서버 응답 대기시간 관리 서비스
+// 익명대화 메시지의 신규 전송·재전송, 연결이 끊긴 동안의 대기, 대화방 종료 시 정리와 서버 응답 대기시간 관리 서비스
 "use client";
 
+import { isAnonymousChatRoomClosed } from "@/lib/api/anonymousChatRoom";
 import {
   addAnonymousChatSocketListener,
   AnonymousChatMessagePublishError,
@@ -10,6 +11,7 @@ import {
   type AnonymousChatPendingMessageFailure,
   useAnonymousChatPendingMessageStore,
 } from "@/stores/anonymousChatPendingMessageStore";
+import { useAnonymousChatStore } from "@/stores/anonymousChatStore";
 
 export const ANONYMOUS_CHAT_MESSAGE_RESPONSE_TIMEOUT_MS = 10_000;
 // 한참 지난 메시지가 뒤늦게 자동으로 전송되지 않도록 다시 연결되기를 기다리는 최대 시간
@@ -28,6 +30,9 @@ const rateLimitTimeouts = new Map<number, ReturnType<typeof setTimeout>>();
 const RATE_LIMIT_CODE = "COMMON_TOO_MANY_REQUESTS";
 const DEFAULT_RATE_LIMIT_WAIT_SECONDS = 1;
 let removeSocketListener: (() => void) | null = null;
+let removeRoomStatusListener: (() => void) | null = null;
+const ROOM_ENDED_CODE = "ROOM_CLOSED";
+const ROOM_ENDED_MESSAGE = "종료된 대화방이라 보내지 못했어요.";
 
 export interface SendAnonymousChatMessageRequest {
   roomId: number;
@@ -65,12 +70,27 @@ function clearMessageTimeouts(clientMessageId: string) {
   clearQueueTimeout(clientMessageId);
 }
 
+function isRoomClosed(roomId: number) {
+  return isAnonymousChatRoomClosed(useAnonymousChatStore.getState().roomsById[roomId]?.roomStatus);
+}
+
+const ROOM_CLOSED_FAILURE = {
+  code: ROOM_ENDED_CODE,
+  message: ROOM_ENDED_MESSAGE,
+  canRetry: false,
+} satisfies Omit<AnonymousChatPendingMessageFailure, "failedAt">;
+
+// 종료된 대화방에는 다시 보내도 저장되지 않으므로 재전송할 수 없는 실패로 표시함
 function markMessageFailed(
   clientMessageId: string,
   failure: Omit<AnonymousChatPendingMessageFailure, "failedAt">,
 ) {
-  useAnonymousChatPendingMessageStore.getState().markPendingMessageFailed(clientMessageId, {
-    ...failure,
+  const pendingStore = useAnonymousChatPendingMessageStore.getState();
+  const roomId = pendingStore.messagesByClientMessageId[clientMessageId]?.roomId;
+  const isClosed = roomId !== undefined && isRoomClosed(roomId) && failure.canRetry;
+
+  pendingStore.markPendingMessageFailed(clientMessageId, {
+    ...(isClosed ? ROOM_CLOSED_FAILURE : failure),
     failedAt: new Date().toISOString(),
   });
 }
@@ -129,6 +149,12 @@ function queueMessage(clientMessageId: string) {
   if (!pendingMessage) return;
 
   clearMessageTimeouts(clientMessageId);
+
+  if (isRoomClosed(pendingMessage.roomId)) {
+    markMessageFailed(clientMessageId, ROOM_CLOSED_FAILURE);
+    return;
+  }
+
   pendingStore.markPendingMessageQueued(clientMessageId);
   queueTimeouts.set(
     clientMessageId,
@@ -319,6 +345,48 @@ export function failAnonymousChatMessage({
   if (roomId !== undefined) sendNextQueuedMessage(roomId);
 }
 
+// 대화방이 끝나면 아직 보내지 않은 메시지와 재전송할 수 있던 실패 메시지를 정리하고 자동 전송을 멈춤
+// 서버 응답을 기다리는 메시지는 종료 직전에 저장됐을 수 있으므로 응답을 계속 기다림
+function failMessagesInClosedRoom(roomId: number) {
+  const { messagesByClientMessageId, clientMessageIdsByRoomId } =
+    useAnonymousChatPendingMessageStore.getState();
+
+  drainingRoomIds.delete(roomId);
+  clearTimeout(rateLimitTimeouts.get(roomId));
+  rateLimitTimeouts.delete(roomId);
+
+  (clientMessageIdsByRoomId[roomId] ?? []).forEach((clientMessageId) => {
+    const message = messagesByClientMessageId[clientMessageId];
+    const shouldFail =
+      message?.status === "QUEUED" || (message?.status === "FAILED" && message.failure?.canRetry);
+
+    if (!shouldFail) return;
+
+    clearMessageTimeouts(clientMessageId);
+    markMessageFailed(clientMessageId, ROOM_CLOSED_FAILURE);
+  });
+}
+
+// 실시간 종료 이벤트, 대화방 조회·복구 결과, 서버 오류 중 어느 경로로 끝나도 놓치지 않도록
+// 대화방 상태가 바뀔 때마다 대기 메시지가 있는 방을 확인함
+function failMessagesInClosedRooms() {
+  Object.keys(useAnonymousChatPendingMessageStore.getState().clientMessageIdsByRoomId)
+    .map(Number)
+    .filter(isRoomClosed)
+    .forEach(failMessagesInClosedRoom);
+}
+
+// 나간 대화방의 메시지는 더 이상 볼 수 없으므로 대기·실패 메시지와 타이머, 자동 전송 상태를 모두 지움
+export function discardAnonymousChatRoomMessages(roomId: number) {
+  const pendingStore = useAnonymousChatPendingMessageStore.getState();
+
+  drainingRoomIds.delete(roomId);
+  clearTimeout(rateLimitTimeouts.get(roomId));
+  rateLimitTimeouts.delete(roomId);
+  (pendingStore.clientMessageIdsByRoomId[roomId] ?? []).forEach(clearMessageTimeouts);
+  pendingStore.removePendingMessagesByRoomId(roomId);
+}
+
 export function startAnonymousChatMessageDelivery() {
   if (removeSocketListener) return;
 
@@ -326,11 +394,16 @@ export function startAnonymousChatMessageDelivery() {
     onConnected: sendQueuedMessagesOnConnected,
     onDisconnected: queueUnconfirmedMessages,
   });
+  removeRoomStatusListener = useAnonymousChatStore.subscribe((state, previousState) => {
+    if (state.roomsById !== previousState.roomsById) failMessagesInClosedRooms();
+  });
 }
 
 export function stopAnonymousChatMessageDelivery() {
   removeSocketListener?.();
   removeSocketListener = null;
+  removeRoomStatusListener?.();
+  removeRoomStatusListener = null;
   drainingRoomIds.clear();
   rateLimitTimeouts.forEach((timeout) => clearTimeout(timeout));
   rateLimitTimeouts.clear();
