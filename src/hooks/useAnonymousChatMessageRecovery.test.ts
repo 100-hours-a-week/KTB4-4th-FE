@@ -15,11 +15,26 @@ const mocks = vi.hoisted(() => ({
   router: { replace: vi.fn() },
   toast: { showToast: vi.fn() },
   socketListeners: new Set<AnonymousChatSocketListener>(),
+  delivery: {
+    completeRecovery: vi.fn(),
+    registerRecovery: vi.fn(),
+    unregisterRecovery: vi.fn(),
+  },
 }));
 
 // 훅의 effect가 다시 실행되지 않도록 렌더링마다 같은 객체를 반환함
 vi.mock("next/navigation", () => ({ useRouter: () => mocks.router }));
 vi.mock("@/contexts/ToastContext", () => ({ useToastContext: () => mocks.toast }));
+// 복구가 끝났다고 전송 모듈에 알리는 시점만 기록함
+vi.mock("@/lib/websocket/anonymousChatMessageDelivery", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  registerAnonymousChatRoomRecovery: (roomId: number) => {
+    mocks.delivery.registerRecovery(roomId);
+
+    return () => mocks.delivery.unregisterRecovery(roomId);
+  },
+  completeAnonymousChatRoomRecovery: mocks.delivery.completeRecovery,
+}));
 vi.mock("@/lib/websocket/anonymousChatSocket", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   addAnonymousChatSocketListener: (listener: AnonymousChatSocketListener) => {
@@ -156,9 +171,49 @@ function renderRecovery() {
 }
 
 beforeEach(() => {
+  Object.values(mocks.delivery).forEach((mock) => mock.mockClear());
   useAnonymousChatStore.getState().reset();
   useAnonymousChatPendingMessageStore.getState().reset();
 });
+
+// 아래 도우미는 setTimeout만 가짜로 바꾼 테스트에서 사용함
+// 시각은 그대로 두고 MSW가 쓰는 0초 타이머만 실행하며 진행 중인 요청과 응답 처리를 끝냄
+async function settleRequests() {
+  for (let count = 0; count < 5; count += 1) {
+    vi.advanceTimersByTime(0);
+    await new Promise((resolve) => realSetTimeout(resolve, 10));
+  }
+}
+
+// expect.poll과 waitFor는 가짜 시각을 움직이므로 사용하지 않고 조건이 맞을 때까지 직접 기다림
+async function waitUntil(isDone: () => boolean) {
+  for (let count = 0; count < 20 && !isDone(); count += 1) {
+    await settleRequests();
+  }
+
+  expect(isDone()).toBe(true);
+}
+
+// failedCount번째 요청이 실패한 뒤 정확히 delayMs가 지났을 때만 다음 요청을 보내는지 확인함
+async function expectRetryAfter(requests: string[], failedCount: number, delayMs: number) {
+  await waitUntil(() => requests.length === failedCount);
+  await settleRequests();
+
+  vi.advanceTimersByTime(delayMs - 1);
+  await settleRequests();
+  expect(requests).toHaveLength(failedCount);
+
+  vi.advanceTimersByTime(1);
+  await waitUntil(() => requests.length > failedCount);
+}
+
+// 가장 긴 재시도 대기 시간이 지나도 요청이 늘지 않는지 확인함
+async function expectNoRetry(requests: string[], requestCount: number) {
+  await settleRequests();
+  vi.advanceTimersByTime(10_000);
+  await settleRequests();
+  expect(requests).toHaveLength(requestCount);
+}
 
 describe("재연결 감지", () => {
   it("첫 연결에서는 메시지를 다시 조회하지 않음", async () => {
@@ -310,44 +365,6 @@ describe("조회 실패 처리", () => {
   afterEach(() => {
     vi.useRealTimers();
   });
-
-  // 시각은 그대로 두고 MSW가 쓰는 0초 타이머만 실행하며 진행 중인 요청과 응답 처리를 끝냄
-  async function settleRequests() {
-    for (let count = 0; count < 5; count += 1) {
-      vi.advanceTimersByTime(0);
-      await new Promise((resolve) => realSetTimeout(resolve, 10));
-    }
-  }
-
-  // expect.poll과 waitFor는 가짜 시각을 움직이므로 사용하지 않고 조건이 맞을 때까지 직접 기다림
-  async function waitUntil(isDone: () => boolean) {
-    for (let count = 0; count < 20 && !isDone(); count += 1) {
-      await settleRequests();
-    }
-
-    expect(isDone()).toBe(true);
-  }
-
-  // failedCount번째 요청이 실패한 뒤 정확히 delayMs가 지났을 때만 다음 요청을 보내는지 확인함
-  async function expectRetryAfter(requests: string[], failedCount: number, delayMs: number) {
-    await waitUntil(() => requests.length === failedCount);
-    await settleRequests();
-
-    vi.advanceTimersByTime(delayMs - 1);
-    await settleRequests();
-    expect(requests).toHaveLength(failedCount);
-
-    vi.advanceTimersByTime(1);
-    await waitUntil(() => requests.length > failedCount);
-  }
-
-  // 가장 긴 재시도 대기 시간이 지나도 요청이 늘지 않는지 확인함
-  async function expectNoRetry(requests: string[], requestCount: number) {
-    await settleRequests();
-    vi.advanceTimersByTime(10_000);
-    await settleRequests();
-    expect(requests).toHaveLength(requestCount);
-  }
 
   it("중간 페이지에서 실패하면 1초 뒤 그 페이지부터 이어서 조회함", async () => {
     const requests = mockMessageServer(createMessageIds(1, 130), {
@@ -636,5 +653,63 @@ describe("전송 대기 메시지 정리", () => {
     expect(requests).toEqual(["?size=20"]);
     expect(getPendingMessageIds()).toEqual(["unsaved"]);
     expect(getStoredMessageIds()).toEqual([10, 11]);
+  });
+});
+
+describe("대기 메시지 자동 전송과의 순서", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("화면에 있는 동안 복구할 방으로 등록하고 나가면 등록을 해제함", () => {
+    const { unmount } = renderRecovery();
+
+    expect(mocks.delivery.registerRecovery).toHaveBeenCalledWith(ROOM_ID);
+
+    unmount();
+    expect(mocks.delivery.unregisterRecovery).toHaveBeenCalledWith(ROOM_ID);
+  });
+
+  it("놓친 메시지를 모두 반영한 뒤 복구가 끝났다고 알림", async () => {
+    mockMessageServer([10, 11]);
+    storeMessages([10]);
+    const { onRecovered } = renderRecovery();
+
+    emitConnected(true);
+    await waitUntil(() => mocks.delivery.completeRecovery.mock.calls.length === 1);
+
+    expect(mocks.delivery.completeRecovery).toHaveBeenCalledWith(ROOM_ID);
+    expect(onRecovered).toHaveBeenCalledTimes(1);
+    expect(getStoredMessageIds()).toEqual([10, 11]);
+  });
+
+  it("다시 조회할 구간이 없어도 복구가 끝났다고 알림", async () => {
+    mockMessageServer([10]);
+    storeMessages([10]);
+    useAnonymousChatStore.getState().finishRoomRecovery(ROOM_ID);
+    renderRecovery();
+
+    emitConnected(true);
+    await waitUntil(() => mocks.delivery.completeRecovery.mock.calls.length === 1);
+  });
+
+  it("재시도를 기다리는 동안에는 알리지 않고 재시도가 모두 실패하면 알림", async () => {
+    const requests = mockMessageServer([10, 11], {
+      getFailure: () => createErrorResponse(500, "서버 오류입니다."),
+    });
+    storeMessages([10]);
+    renderRecovery();
+
+    emitConnected(true);
+    await expectRetryAfter(requests, 1, 1_000);
+    expect(mocks.delivery.completeRecovery).not.toHaveBeenCalled();
+
+    await expectRetryAfter(requests, 2, 2_000);
+    await expectRetryAfter(requests, 3, 4_000);
+    await waitUntil(() => mocks.delivery.completeRecovery.mock.calls.length === 1);
   });
 });

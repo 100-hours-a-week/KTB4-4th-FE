@@ -12,7 +12,11 @@ import {
   type AnonymousChatRoomMessages,
 } from "@/lib/api/anonymousChatRoom";
 import { ApiRequestError } from "@/lib/api/client";
-import { confirmAnonymousChatMessage } from "@/lib/websocket/anonymousChatMessageDelivery";
+import {
+  completeAnonymousChatRoomRecovery,
+  confirmAnonymousChatMessage,
+  registerAnonymousChatRoomRecovery,
+} from "@/lib/websocket/anonymousChatMessageDelivery";
 import { addAnonymousChatSocketListener } from "@/lib/websocket/anonymousChatSocket";
 import { useAnonymousChatPendingMessageStore } from "@/stores/anonymousChatPendingMessageStore";
 import { useAnonymousChatStore } from "@/stores/anonymousChatStore";
@@ -207,9 +211,15 @@ export function useAnonymousChatMessageRecovery(
         if (requestController === currentRequestController) {
           requestController = null;
         }
+
+        // 새 재연결이 시작됐거나 재시도를 기다리는 중이면 아직 복구가 끝나지 않음
+        if (version === recoveryVersion && retryTimer === null) {
+          completeAnonymousChatRoomRecovery(chatId);
+        }
       }
     };
 
+    const unregisterRecovery = registerAnonymousChatRoomRecovery(chatId);
     const removeSocketListener = addAnonymousChatSocketListener({
       onConnected: ({ isReconnect }) => {
         if (!isReconnect) return;
@@ -223,6 +233,7 @@ export function useAnonymousChatMessageRecovery(
     });
 
     return () => {
+      unregisterRecovery();
       removeSocketListener();
       recoveryVersion += 1;
       clearRecovery();

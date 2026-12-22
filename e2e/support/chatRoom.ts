@@ -11,8 +11,8 @@ export function createMessageTag() {
   return `e2e-${randomUUID().slice(0, 8)}`;
 }
 
-export async function openChatRoom(page: Page) {
-  await page.goto(`/chat/${getChatRoomId()}`);
+export async function openChatRoom(page: Page, roomId = getChatRoomId()) {
+  await page.goto(`/chat/${roomId}`);
   await expect(page.getByPlaceholder("메시지 입력")).toBeEnabled();
   await waitForChatConnection(page);
 }
