@@ -24,7 +24,7 @@ test("끊긴 동안 상대가 나가면 대기 메시지를 보내지 않고 재
   await disconnectChat(userAPage);
   await userAPage.getByPlaceholder("메시지 입력").fill(content);
   await userAPage.getByPlaceholder("메시지 입력").press("Enter");
-  await expect(message.getByText("전송 중")).toBeVisible();
+  await expect(message.getByText("연결되면 전송")).toBeVisible();
 
   await leaveChatRoom(userBPage, roomId);
   await reconnectChat(userAPage);

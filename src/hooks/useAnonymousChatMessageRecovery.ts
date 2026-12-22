@@ -1,10 +1,10 @@
-// 익명대화 WebSocket 재연결 시 열린 방의 놓친 메시지를 다시 조회해 스토어에 반영하는 훅
+// 익명대화 WebSocket 재연결 시 열린 방의 놓친 메시지를 다시 조회해 스토어에 반영하고
+// 자동 재시도까지 실패하면 직접 다시 시도할 수 있도록 실패 상태를 알려주는 훅
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useEffect, useEffectEvent } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 
-import { useToastContext } from "@/contexts/ToastContext";
 import {
   getAnonymousChatRoomMessages,
   getAnonymousChatRoomMessagesAfter,
@@ -35,8 +35,6 @@ const MAX_MISSED_MESSAGE_PAGES = 10;
 const MAX_RECONNECT_RECOVERY_RETRY_ATTEMPTS = 3;
 const RECONNECT_RECOVERY_RETRY_BASE_DELAY_MS = 1_000;
 const RECONNECT_RECOVERY_RETRY_MAX_DELAY_MS = 4_000;
-const RECONNECT_RECOVERY_FAILED_MESSAGE =
-  "연결은 복구됐지만 누락된 메시지를 불러오지 못했어요. 잠시 후 다시 확인해 주세요.";
 
 function getReconnectRecoveryRetryDelay(error: unknown, retryAttempt: number) {
   if (
@@ -78,8 +76,10 @@ export function useAnonymousChatMessageRecovery(
   onRecovered: (roomStatus: AnonymousChatRecoveredRoomStatus) => void,
 ) {
   const router = useRouter();
-  const { showToast } = useToastContext();
   const notifyRecovered = useEffectEvent(onRecovered);
+  const [hasRecoveryFailed, setHasRecoveryFailed] = useState(false);
+  // 효과 안에서 만든 복구 시작 함수를 버튼에서 호출하기 위해 보관함
+  const startRecoveryRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     let requestController: AbortController | null = null;
@@ -206,7 +206,7 @@ export function useAnonymousChatMessageRecovery(
           return;
         }
 
-        showToast(RECONNECT_RECOVERY_FAILED_MESSAGE);
+        setHasRecoveryFailed(true);
       } finally {
         if (requestController === currentRequestController) {
           requestController = null;
@@ -220,23 +220,38 @@ export function useAnonymousChatMessageRecovery(
     };
 
     const unregisterRecovery = registerAnonymousChatRoomRecovery(chatId);
+    // 재연결과 직접 다시 시도 모두 처음 실패한 기준부터 다시 조회함
+    const startRecovery = () => {
+      recoveryVersion += 1;
+      clearRecovery();
+      setHasRecoveryFailed(false);
+      useAnonymousChatStore.getState().startRoomRecovery(chatId);
+      recoveredPageCount = 0;
+      void recoverMessages(recoveryVersion, 0);
+    };
+
+    startRecoveryRef.current = startRecovery;
+
     const removeSocketListener = addAnonymousChatSocketListener({
       onConnected: ({ isReconnect }) => {
         if (!isReconnect) return;
 
-        recoveryVersion += 1;
-        clearRecovery();
-        useAnonymousChatStore.getState().startRoomRecovery(chatId);
-        recoveredPageCount = 0;
-        void recoverMessages(recoveryVersion, 0);
+        startRecovery();
       },
     });
 
     return () => {
+      startRecoveryRef.current = null;
       unregisterRecovery();
       removeSocketListener();
       recoveryVersion += 1;
       clearRecovery();
     };
-  }, [chatId, router, showToast]);
+  }, [chatId, router]);
+
+  const retryRecovery = useCallback(() => {
+    startRecoveryRef.current?.();
+  }, []);
+
+  return { hasRecoveryFailed, retryRecovery };
 }

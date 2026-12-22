@@ -242,3 +242,68 @@ describe("입장 조회를 기다리는 동안", () => {
     });
   });
 });
+
+describe("전송 대기 메시지 표시", () => {
+  function addPendingMessage(clientMessageId: string, content: string) {
+    useAnonymousChatPendingMessageStore.getState().addPendingMessage({
+      roomId: ROOM_ID,
+      clientMessageId,
+      content,
+      sentAt: getSentAt(10),
+      lastAttemptAt: getSentAt(10),
+    });
+  }
+
+  function getMyMessage(content: string) {
+    return screen
+      .getAllByRole("article", { name: /^내 메시지/ })
+      .find((article) => article.textContent?.includes(content));
+  }
+
+  it("연결을 기다리는 메시지는 연결되면 전송으로, 보내는 중인 메시지는 전송 중으로 표시함", async () => {
+    mockRoomServer(3);
+    addPendingMessage("queued", "대기 메시지");
+    addPendingMessage("sending", "전송 메시지");
+    useAnonymousChatPendingMessageStore.getState().markPendingMessageQueued("queued");
+
+    render(<AnonymousChatRoomContent chatId={ROOM_ID} />);
+    await screen.findByRole("log");
+
+    expect(getMyMessage("대기 메시지")?.textContent).toContain("연결되면 전송");
+    expect(getMyMessage("대기 메시지")?.textContent).not.toContain("전송 중");
+    expect(getMyMessage("전송 메시지")?.textContent).toContain("전송 중");
+  });
+});
+
+describe("놓친 메시지 복구 실패 안내", () => {
+  it("토스트 대신 입력창 위에 안내하고 다시 불러오면 빠진 메시지를 표시함", async () => {
+    const room = mockRoomServer(3);
+    let failRecovery = true;
+
+    server.use(
+      http.get("*/api/v1/anonymous-chats/:roomId/messages", ({ request }) => {
+        const isRecovery = new URL(request.url).searchParams.has("afterMessageId");
+
+        if (isRecovery && failRecovery) {
+          return HttpResponse.json({ message: "잘못된 요청입니다.", data: null }, { status: 400 });
+        }
+
+        return undefined;
+      }),
+    );
+
+    render(<AnonymousChatRoomContent chatId={ROOM_ID} />);
+    await screen.findByRole("log");
+
+    room.lastMessageId = 5;
+    emitReconnected();
+    await screen.findByText("누락된 메시지를 불러오지 못했어요.");
+    expect(mocks.toast.showToast).not.toHaveBeenCalled();
+
+    failRecovery = false;
+    fireEvent.click(screen.getByRole("button", { name: "다시 불러오기" }));
+
+    await waitFor(() => expect(getDisplayedMessageIds()).toEqual(createMessageIds(1, 5)));
+    expect(screen.queryByText("누락된 메시지를 불러오지 못했어요.")).toBeNull();
+  });
+});

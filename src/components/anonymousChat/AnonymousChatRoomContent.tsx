@@ -230,21 +230,24 @@ export default function AnonymousChatRoomContent({ chatId }: AnonymousChatRoomCo
     return addAnonymousChatEventHandler(handleEvent);
   }, [chatId]);
 
-  useAnonymousChatMessageRecovery(chatId, ({ pagination, ...recoveredRoomStatus }) => {
-    setRoomState((current) =>
-      current.status === "loaded"
-        ? {
-            ...current,
-            room: {
-              ...current.room,
-              ...recoveredRoomStatus,
-              ...pagination,
-              messages: getStoredMessages(chatId),
-            },
-          }
-        : current,
-    );
-  });
+  const { hasRecoveryFailed, retryRecovery } = useAnonymousChatMessageRecovery(
+    chatId,
+    ({ pagination, ...recoveredRoomStatus }) => {
+      setRoomState((current) =>
+        current.status === "loaded"
+          ? {
+              ...current,
+              room: {
+                ...current.room,
+                ...recoveredRoomStatus,
+                ...pagination,
+                messages: getStoredMessages(chatId),
+              },
+            }
+          : current,
+      );
+    },
+  );
 
   useEffect(() => {
     const requestController = new AbortController();
@@ -734,7 +737,12 @@ export default function AnonymousChatRoomContent({ chatId }: AnonymousChatRoomCo
         </>
       )}
 
-      <AnonymousChatComposer chatId={room.roomId} isDisabled={isMessageSendingDisabled} />
+      <AnonymousChatComposer
+        chatId={room.roomId}
+        isDisabled={isMessageSendingDisabled}
+        hasRecoveryFailed={hasRecoveryFailed}
+        onRetryRecovery={retryRecovery}
+      />
 
       <AnonymousChatReportModal
         open={openModal === "report"}
