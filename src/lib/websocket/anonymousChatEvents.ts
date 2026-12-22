@@ -368,13 +368,22 @@ function notifyEventHandlers(event: AnonymousChatEvent) {
   });
 }
 
+function dispatchEvent(event: AnonymousChatEvent) {
+  applyEventToStore(event);
+  notifyEventHandlers(event);
+}
+
 function handleMessage(message: IMessage) {
   const event = parseAnonymousChatEvent(message.body);
 
   if (!event) return;
 
-  applyEventToStore(event);
-  notifyEventHandlers(event);
+  dispatchEvent(event);
+}
+
+// 저장 확인 응답을 받지 못했지만 조회로 저장을 확인한 내 메시지를 실시간 확인과 같은 경로로 반영함
+export function dispatchConfirmedAnonymousChatMessage(data: AnonymousChatMessageSentEvent["data"]) {
+  dispatchEvent({ type: "ANONYMOUS_CHAT_MESSAGE_SENT", data });
 }
 
 export function addAnonymousChatEventHandler(handler: AnonymousChatEventHandler) {

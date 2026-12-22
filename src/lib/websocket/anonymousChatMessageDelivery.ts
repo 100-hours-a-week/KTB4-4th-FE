@@ -1,7 +1,12 @@
-// 익명대화 메시지의 신규 전송·재전송, 연결이 끊긴 동안의 대기, 대화방 종료 시 정리와 서버 응답 대기시간 관리 서비스
+// 익명대화 메시지의 신규 전송·재전송, 연결이 끊긴 동안의 대기, 대화방 종료 시 정리와
+// 서버 응답이 없는 메시지의 저장 여부 확인 서비스
 "use client";
 
-import { isAnonymousChatRoomClosed } from "@/lib/api/anonymousChatRoom";
+import {
+  getAnonymousChatRoomMessages,
+  isAnonymousChatRoomClosed,
+} from "@/lib/api/anonymousChatRoom";
+import { dispatchConfirmedAnonymousChatMessage } from "@/lib/websocket/anonymousChatEvents";
 import {
   addAnonymousChatSocketListener,
   AnonymousChatMessagePublishError,
@@ -117,15 +122,58 @@ function scheduleResponseTimeout(clientMessageId: string, lastAttemptAt: string)
       return;
     }
 
-    markMessageFailed(clientMessageId, {
-      code: RESPONSE_TIMEOUT_CODE,
-      message: RESPONSE_TIMEOUT_MESSAGE,
-      canRetry: true,
-    });
-    sendNextQueuedMessage(pendingMessage.roomId);
+    void checkUnconfirmedMessage(clientMessageId, pendingMessage.roomId, lastAttemptAt);
   }, ANONYMOUS_CHAT_MESSAGE_RESPONSE_TIMEOUT_MS);
 
   responseTimeouts.set(clientMessageId, timeout);
+}
+
+// 저장 확인 응답이 사라졌을 수 있으므로 실패로 바꾸기 전에 최신 메시지에서 저장 여부를 확인함
+// 확인하는 동안은 전송 중으로 두고, 그사이 응답이 오거나 다시 보낸 경우에는 결과를 반영하지 않음
+async function checkUnconfirmedMessage(
+  clientMessageId: string,
+  roomId: number,
+  lastAttemptAt: string,
+) {
+  let savedMessage;
+
+  try {
+    const { messages } = await getAnonymousChatRoomMessages({ roomId });
+
+    savedMessage = messages.find(
+      (message) => message.isMine && message.clientMessageId === clientMessageId,
+    );
+  } catch {
+    savedMessage = undefined;
+  }
+
+  const pendingMessage =
+    useAnonymousChatPendingMessageStore.getState().messagesByClientMessageId[clientMessageId];
+
+  if (!pendingMessage) return;
+
+  // 저장이 확인되면 확인 중에 끊겨 대기 중이어도 다시 보내지 않도록 확정함
+  if (savedMessage) {
+    dispatchConfirmedAnonymousChatMessage({
+      roomId,
+      clientMessageId,
+      messageId: savedMessage.messageId,
+      content: savedMessage.content,
+      sentAt: savedMessage.sentAt,
+    });
+    return;
+  }
+
+  if (pendingMessage.status !== "SENDING" || pendingMessage.lastAttemptAt !== lastAttemptAt) {
+    return;
+  }
+
+  markMessageFailed(clientMessageId, {
+    code: RESPONSE_TIMEOUT_CODE,
+    message: RESPONSE_TIMEOUT_MESSAGE,
+    canRetry: true,
+  });
+  sendNextQueuedMessage(roomId);
 }
 
 function getRemainingQueueTime(requestedAt: string) {
