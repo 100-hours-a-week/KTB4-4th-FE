@@ -3,7 +3,8 @@
 
 import { create } from "zustand";
 
-export type AnonymousChatPendingMessageStatus = "SENDING" | "FAILED";
+// QUEUED: 연결이 끊겨 보내지 못했거나 결과를 확인하지 못해 다시 연결되기를 기다리는 상태
+export type AnonymousChatPendingMessageStatus = "QUEUED" | "SENDING" | "FAILED";
 
 export interface AnonymousChatPendingMessageFailure {
   code: string;
@@ -19,6 +20,8 @@ export interface AnonymousChatPendingMessage {
   content: string;
   sentAt: string;
   lastAttemptAt: string;
+  // 자동 전송 제한 시간을 계산하는 기준으로 처음 보내거나 직접 재전송한 시각
+  requestedAt: string;
   status: AnonymousChatPendingMessageStatus;
   isRetrying: boolean;
   failure: AnonymousChatPendingMessageFailure | null;
@@ -33,6 +36,7 @@ interface AnonymousChatPendingMessageState {
   messagesByClientMessageId: Record<string, AnonymousChatPendingMessage>;
   clientMessageIdsByRoomId: Record<number, string[]>;
   addPendingMessage: (message: NewAnonymousChatPendingMessage) => void;
+  markPendingMessageQueued: (clientMessageId: string) => void;
   markPendingMessageSending: (
     clientMessageId: string,
     lastAttemptAt: string,
@@ -69,6 +73,7 @@ export const useAnonymousChatPendingMessageStore = create<AnonymousChatPendingMe
             ...state.messagesByClientMessageId,
             [message.clientMessageId]: {
               ...message,
+              requestedAt: message.sentAt,
               status: "SENDING",
               isRetrying: false,
               failure: null,
@@ -80,6 +85,20 @@ export const useAnonymousChatPendingMessageStore = create<AnonymousChatPendingMe
               ...(state.clientMessageIdsByRoomId[message.roomId] ?? []),
               message.clientMessageId,
             ],
+          },
+        };
+      }),
+
+    markPendingMessageQueued: (clientMessageId) =>
+      set((state) => {
+        const message = state.messagesByClientMessageId[clientMessageId];
+
+        if (!message) return state;
+
+        return {
+          messagesByClientMessageId: {
+            ...state.messagesByClientMessageId,
+            [clientMessageId]: { ...message, status: "QUEUED", isRetrying: false, failure: null },
           },
         };
       }),
@@ -96,6 +115,7 @@ export const useAnonymousChatPendingMessageStore = create<AnonymousChatPendingMe
             [clientMessageId]: {
               ...message,
               lastAttemptAt,
+              requestedAt: isRetrying ? lastAttemptAt : message.requestedAt,
               status: "SENDING",
               isRetrying,
               failure: null,
