@@ -53,7 +53,7 @@ type PendingDisplayMessage = {
   isMine: true;
   unreadCount: 0;
   sentAt: string;
-  deliveryStatus: "SENDING" | "FAILED";
+  deliveryStatus: "QUEUED" | "SENDING" | "FAILED";
   isRetrying: boolean;
   failure: AnonymousChatPendingMessageFailure | null;
 };
@@ -88,8 +88,7 @@ function createDisplayMessages(
         isMine: true,
         unreadCount: 0,
         sentAt: message.sentAt,
-        // 다시 연결되면 자동으로 보내므로 대기 중인 메시지도 전송 중으로 표시함
-        deliveryStatus: message.status === "QUEUED" ? "SENDING" : message.status,
+        deliveryStatus: message.status,
         isRetrying: message.isRetrying,
         failure: message.failure,
       })),
@@ -260,6 +259,12 @@ function MyMessage({
       {message.deliveryStatus === "SENDING" && !isRetrying && (
         <p role="status" className="mt-1 text-caption text-muted">
           전송 중
+        </p>
+      )}
+      {/* 연결을 기다리는 메시지는 실제로 보내는 중인 메시지와 구분해 표시함 */}
+      {message.deliveryStatus === "QUEUED" && (
+        <p role="status" className="mt-1 text-caption text-muted">
+          연결되면 전송
         </p>
       )}
     </article>

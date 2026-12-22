@@ -1,5 +1,5 @@
 // 재연결 시 놓친 메시지를 복구하는 훅의 동작 검증
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -165,9 +165,11 @@ function getStoredMessageIds() {
 function renderRecovery() {
   const onRecovered = vi.fn();
 
-  const { unmount } = renderHook(() => useAnonymousChatMessageRecovery(ROOM_ID, onRecovered));
+  const { result, unmount } = renderHook(() =>
+    useAnonymousChatMessageRecovery(ROOM_ID, onRecovered),
+  );
 
-  return { onRecovered, unmount };
+  return { onRecovered, result, unmount };
 }
 
 beforeEach(() => {
@@ -406,24 +408,22 @@ describe("조회 실패 처리", () => {
     expect(getStoredMessageIds()).toEqual([10, 11]);
   });
 
-  it("계속 실패하면 1초·2초·4초 뒤 재시도하고 안내를 한 번 표시함", async () => {
+  it("계속 실패하면 1초·2초·4초 뒤 재시도하고 토스트 대신 복구 실패 상태를 알림", async () => {
     const requests = mockMessageServer([10, 11], {
       getFailure: () => createErrorResponse(500, "서버 오류입니다."),
     });
     storeMessages([10]);
-    const { onRecovered } = renderRecovery();
+    const { onRecovered, result } = renderRecovery();
 
     emitConnected(true);
     await expectRetryAfter(requests, 1, 1_000);
+    expect(result.current.hasRecoveryFailed).toBe(false);
     await expectRetryAfter(requests, 2, 2_000);
     await expectRetryAfter(requests, 3, 4_000);
-    await waitUntil(() => mocks.toast.showToast.mock.calls.length === 1);
+    await waitUntil(() => result.current.hasRecoveryFailed);
 
     await expectNoRetry(requests, 4);
-    expect(mocks.toast.showToast).toHaveBeenCalledTimes(1);
-    expect(mocks.toast.showToast).toHaveBeenCalledWith(
-      "연결은 복구됐지만 누락된 메시지를 불러오지 못했어요. 잠시 후 다시 확인해 주세요.",
-    );
+    expect(mocks.toast.showToast).not.toHaveBeenCalled();
     expect(onRecovered).not.toHaveBeenCalled();
     expect(getStoredMessageIds()).toEqual([10]);
   });
@@ -503,13 +503,13 @@ describe("조회 실패 처리", () => {
         requestNumber <= 4 ? createErrorResponse(503, "일시적인 오류입니다.") : undefined,
     });
     storeMessages([10]);
-    const { onRecovered } = renderRecovery();
+    const { onRecovered, result } = renderRecovery();
 
     emitConnected(true);
     await expectRetryAfter(requests, 1, 1_000);
     await expectRetryAfter(requests, 2, 2_000);
     await expectRetryAfter(requests, 3, 4_000);
-    await waitUntil(() => mocks.toast.showToast.mock.calls.length === 1);
+    await waitUntil(() => result.current.hasRecoveryFailed);
     receiveMessageAndReconnect(50);
     await waitUntil(() => onRecovered.mock.calls.length > 0);
 
@@ -711,5 +711,73 @@ describe("대기 메시지 자동 전송과의 순서", () => {
     await expectRetryAfter(requests, 2, 2_000);
     await expectRetryAfter(requests, 3, 4_000);
     await waitUntil(() => mocks.delivery.completeRecovery.mock.calls.length === 1);
+  });
+});
+
+describe("복구 실패 후 직접 다시 시도", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function failRecovery(
+    requests: string[],
+    result: { current: { hasRecoveryFailed: boolean } },
+  ) {
+    emitConnected(true);
+    await expectRetryAfter(requests, 1, 1_000);
+    await expectRetryAfter(requests, 2, 2_000);
+    await expectRetryAfter(requests, 3, 4_000);
+    await waitUntil(() => result.current.hasRecoveryFailed);
+  }
+
+  it("다시 시도하면 처음 실패한 기준부터 조회하고 성공하면 실패 상태를 지움", async () => {
+    const requests = mockMessageServer([10, 11, 12], {
+      getFailure: (requestNumber) =>
+        requestNumber <= 4 ? createErrorResponse(503, "일시적인 오류입니다.") : undefined,
+    });
+    storeMessages([10]);
+    const { onRecovered, result } = renderRecovery();
+
+    await failRecovery(requests, result);
+    act(() => result.current.retryRecovery());
+    await waitUntil(() => !result.current.hasRecoveryFailed && onRecovered.mock.calls.length > 0);
+
+    expect(requests.at(-1)).toBe("?afterMessageId=10&size=50");
+    expect(getStoredMessageIds()).toEqual([10, 11, 12]);
+    expect(mocks.delivery.completeRecovery).toHaveBeenCalledWith(ROOM_ID);
+  });
+
+  it("다시 시도해도 실패하면 자동 재시도를 다시 거친 뒤 실패 상태로 돌아옴", async () => {
+    const requests = mockMessageServer([10, 11], {
+      getFailure: () => createErrorResponse(503, "일시적인 오류입니다."),
+    });
+    storeMessages([10]);
+    const { result } = renderRecovery();
+
+    await failRecovery(requests, result);
+    act(() => result.current.retryRecovery());
+    expect(result.current.hasRecoveryFailed).toBe(false);
+
+    await expectRetryAfter(requests, 5, 1_000);
+    await expectRetryAfter(requests, 6, 2_000);
+    await expectRetryAfter(requests, 7, 4_000);
+    await waitUntil(() => result.current.hasRecoveryFailed);
+  });
+
+  it("다음 재연결에서 복구가 성공해도 실패 상태를 지움", async () => {
+    const requests = mockMessageServer([10, 11], {
+      getFailure: (requestNumber) =>
+        requestNumber <= 4 ? createErrorResponse(503, "일시적인 오류입니다.") : undefined,
+    });
+    storeMessages([10]);
+    const { result } = renderRecovery();
+
+    await failRecovery(requests, result);
+    emitConnected(true);
+    await waitUntil(() => !result.current.hasRecoveryFailed);
   });
 });
