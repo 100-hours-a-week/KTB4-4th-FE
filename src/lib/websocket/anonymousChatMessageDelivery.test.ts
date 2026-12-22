@@ -1,9 +1,16 @@
-// 연결이 끊긴 동안 보내지 못한 익명대화 메시지의 대기·자동 재전송과 대화방 종료·퇴장 시 정리 검증
+// 연결이 끊긴 동안 보내지 못한 익명대화 메시지의 대기·자동 재전송, 응답이 없는 메시지의 저장 확인과
+// 대화방 종료·퇴장 시 정리 검증
 import { render } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import AnonymousChatSocketInitializer from "@/components/layout/AnonymousChatSocketInitializer";
+import type * as AnonymousChatRoomApiModule from "@/lib/api/anonymousChatRoom";
+import type { AnonymousChatMessage, AnonymousChatRoomMessages } from "@/lib/api/anonymousChatRoom";
+import {
+  type AnonymousChatEvent,
+  addAnonymousChatEventHandler,
+} from "@/lib/websocket/anonymousChatEvents";
 import {
   confirmAnonymousChatMessage,
   completeAnonymousChatRoomRecovery,
@@ -29,6 +36,14 @@ const mocks = vi.hoisted(() => ({
   isConnected: true,
   published: [] as AnonymousChatMessagePublishRequest[],
   socketListeners: new Set<AnonymousChatSocketListener>(),
+  // 서버에 저장된 내 메시지 목록과, 응답이 없을 때 앱이 보내는 최신 메시지 조회
+  savedMessages: [] as AnonymousChatMessage[],
+  getMessages: vi.fn(),
+}));
+
+vi.mock("@/lib/api/anonymousChatRoom", async (importOriginal) => ({
+  ...(await importOriginal<typeof AnonymousChatRoomApiModule>()),
+  getAnonymousChatRoomMessages: (params: { roomId: number }) => mocks.getMessages(params),
 }));
 
 vi.mock("@/lib/anonymousChatUnreadSync", () => ({
@@ -120,6 +135,55 @@ function getPendingMessage(clientMessageId: string) {
   return useAnonymousChatPendingMessageStore.getState().messagesByClientMessageId[clientMessageId];
 }
 
+// 응답만 받지 못하고 서버에는 저장된 상황을 만듦
+function saveOnServer(clientMessageId: string) {
+  const request = mocks.published.findLast((item) => item.clientMessageId === clientMessageId);
+  const message = {
+    messageId: nextMessageId++,
+    clientMessageId,
+    content: request?.content ?? "",
+    isMine: true,
+    unreadCount: 1,
+    sentAt: new Date().toISOString(),
+  };
+
+  mocks.savedMessages.push(message);
+
+  return message;
+}
+
+function createMessagePage(): AnonymousChatRoomMessages & { targetName: string | null } {
+  return {
+    targetName: null,
+    roomStatus: "ACTIVE",
+    endedReason: null,
+    endedAt: null,
+    messages: [...mocks.savedMessages],
+    nextCursor: null,
+    hasNext: false,
+  };
+}
+
+// 조회 응답을 테스트가 원하는 시점에 돌려주도록 붙잡아 둠
+function holdMessagesRequest() {
+  let respond: (result: "saved-list" | Error) => void = () => undefined;
+
+  mocks.getMessages.mockImplementationOnce(
+    () =>
+      new Promise((resolve, reject) => {
+        respond = (result) =>
+          result instanceof Error ? reject(result) : resolve(createMessagePage());
+      }),
+  );
+
+  return {
+    respond: async (result: "saved-list" | Error = "saved-list") => {
+      respond(result);
+      await vi.advanceTimersByTimeAsync(0);
+    },
+  };
+}
+
 function getPublishedContents() {
   return mocks.published.map(({ content }) => content);
 }
@@ -129,6 +193,9 @@ beforeEach(() => {
   mocks.isConnected = true;
   mocks.published.length = 0;
   mocks.socketListeners.clear();
+  mocks.savedMessages.length = 0;
+  mocks.getMessages.mockReset();
+  mocks.getMessages.mockImplementation(() => Promise.resolve(createMessagePage()));
   useAnonymousChatStore.getState().reset();
   render(createElement(AnonymousChatSocketInitializer));
 });
@@ -153,10 +220,10 @@ describe("연결된 상태의 기존 동작", () => {
     expect(getPendingMessage(id)).toBeUndefined();
   });
 
-  it("10초 동안 응답이 없으면 재전송할 수 있는 실패로 바꾼다", () => {
+  it("10초 동안 응답이 없고 서버에도 저장되지 않았으면 재전송할 수 있는 실패로 바꾼다", async () => {
     const id = send("첫째");
 
-    vi.advanceTimersByTime(RESPONSE_TIMEOUT_MS);
+    await vi.advanceTimersByTimeAsync(RESPONSE_TIMEOUT_MS);
 
     expect(getPendingMessage(id)).toMatchObject({ status: "FAILED", failure: { canRetry: true } });
   });
@@ -328,12 +395,12 @@ describe("자동 전송 중 예외", () => {
     expect(getPublishedContents()).toEqual(["첫째", "둘째"]);
   });
 
-  it("응답이 10초 동안 없으면 실패로 바꾸고 다음 메시지를 보낸다", () => {
+  it("응답이 10초 동안 없고 저장되지 않았으면 실패로 바꾸고 다음 메시지를 보낸다", async () => {
     disconnect();
     const ids = [send("첫째"), send("둘째")];
 
     connect();
-    vi.advanceTimersByTime(RESPONSE_TIMEOUT_MS);
+    await vi.advanceTimersByTimeAsync(RESPONSE_TIMEOUT_MS);
 
     expect(getPendingMessage(ids[0]).status).toBe("FAILED");
     expect(getPublishedContents()).toEqual(["첫째", "둘째"]);
@@ -442,19 +509,19 @@ describe("대화방 종료", () => {
     expect(getPendingMessage(id)).toBeUndefined();
   });
 
-  it("서버 응답을 기다리던 메시지가 응답 없이 10초가 지나면 재전송할 수 없는 실패로 바꾼다", () => {
+  it("서버 응답을 기다리던 메시지가 응답 없이 10초가 지나고 저장되지 않았으면 재전송할 수 없는 실패로 바꾼다", async () => {
     const id = send("첫째");
 
     endRoomByEvent();
-    vi.advanceTimersByTime(RESPONSE_TIMEOUT_MS);
+    await vi.advanceTimersByTimeAsync(RESPONSE_TIMEOUT_MS);
 
     expect(getPendingMessage(id)).toMatchObject({ status: "FAILED", failure: { canRetry: false } });
   });
 
-  it("이미 실패한 메시지는 재전송할 수 없게 바꾼다", () => {
+  it("이미 실패한 메시지는 재전송할 수 없게 바꾼다", async () => {
     const id = send("첫째");
 
-    vi.advanceTimersByTime(RESPONSE_TIMEOUT_MS);
+    await vi.advanceTimersByTimeAsync(RESPONSE_TIMEOUT_MS);
     expect(getPendingMessage(id).failure?.canRetry).toBe(true);
 
     endRoomByEvent();
@@ -573,5 +640,154 @@ describe("놓친 메시지 복구와의 순서", () => {
     unregister();
 
     expect(getPublishedContents()).toEqual(["첫째"]);
+  });
+});
+
+describe("응답이 없는 메시지의 저장 확인", () => {
+  it("10초 동안 응답이 없으면 그 대화방의 최신 메시지를 조회해 저장 여부를 확인한다", async () => {
+    send("첫째");
+
+    await vi.advanceTimersByTimeAsync(RESPONSE_TIMEOUT_MS - 1);
+    expect(mocks.getMessages).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.getMessages).toHaveBeenCalledWith(expect.objectContaining({ roomId: ROOM_ID }));
+  });
+
+  it("확인하는 동안에는 전송 중으로 유지한다", async () => {
+    const id = send("첫째");
+
+    holdMessagesRequest();
+    await vi.advanceTimersByTimeAsync(RESPONSE_TIMEOUT_MS);
+
+    expect(getPendingMessage(id).status).toBe("SENDING");
+  });
+
+  it("서버에 저장돼 있으면 실패로 바꾸지 않고 보낸 메시지로 확정한다", async () => {
+    const id = send("첫째");
+    const saved = saveOnServer(id);
+
+    await vi.advanceTimersByTimeAsync(RESPONSE_TIMEOUT_MS);
+
+    expect(getPendingMessage(id)).toBeUndefined();
+    expect(useAnonymousChatStore.getState().messagesById[saved.messageId]).toMatchObject({
+      clientMessageId: id,
+      content: "첫째",
+      isMine: true,
+    });
+    expect(getPublishedContents()).toEqual(["첫째"]);
+  });
+
+  it("저장을 확인하면 대화방 화면이 표시할 수 있도록 보낸 메시지 이벤트를 알린다", async () => {
+    const events: AnonymousChatEvent[] = [];
+    const removeHandler = addAnonymousChatEventHandler((event) => events.push(event));
+    const id = send("첫째");
+    const saved = saveOnServer(id);
+
+    await vi.advanceTimersByTimeAsync(RESPONSE_TIMEOUT_MS);
+    removeHandler();
+
+    expect(events).toEqual([
+      {
+        type: "ANONYMOUS_CHAT_MESSAGE_SENT",
+        data: {
+          roomId: ROOM_ID,
+          clientMessageId: id,
+          messageId: saved.messageId,
+          content: "첫째",
+          sentAt: saved.sentAt,
+        },
+      },
+    ]);
+  });
+
+  it("조회에 실패하면 재전송할 수 있는 실패로 바꾼다", async () => {
+    const id = send("첫째");
+
+    mocks.getMessages.mockRejectedValueOnce(new Error("조회 실패"));
+    await vi.advanceTimersByTimeAsync(RESPONSE_TIMEOUT_MS);
+
+    expect(getPendingMessage(id)).toMatchObject({ status: "FAILED", failure: { canRetry: true } });
+  });
+
+  it("확인하는 동안 늦게 온 저장 확인은 한 번만 반영하고 조회 결과는 무시한다", async () => {
+    const events: AnonymousChatEvent[] = [];
+    const removeHandler = addAnonymousChatEventHandler((event) => events.push(event));
+    const id = send("첫째");
+    const request = holdMessagesRequest();
+
+    await vi.advanceTimersByTimeAsync(RESPONSE_TIMEOUT_MS);
+    confirmByServer(id);
+    await request.respond();
+    removeHandler();
+
+    expect(getPendingMessage(id)).toBeUndefined();
+    expect(events.filter((event) => event.type === "ANONYMOUS_CHAT_MESSAGE_SENT")).toHaveLength(1);
+  });
+
+  it("확인하는 동안 끊기고 저장돼 있었으면 다시 연결돼도 보내지 않는다", async () => {
+    const id = send("첫째");
+    const request = holdMessagesRequest();
+
+    await vi.advanceTimersByTimeAsync(RESPONSE_TIMEOUT_MS);
+    disconnect();
+    saveOnServer(id);
+    await request.respond();
+    connect();
+
+    expect(getPendingMessage(id)).toBeUndefined();
+    expect(getPublishedContents()).toEqual(["첫째"]);
+  });
+
+  it("확인하는 동안 끊기고 저장되지 않았으면 실패로 바꾸지 않고 다시 연결되면 보낸다", async () => {
+    const id = send("첫째");
+    const request = holdMessagesRequest();
+
+    await vi.advanceTimersByTimeAsync(RESPONSE_TIMEOUT_MS);
+    disconnect();
+    await request.respond();
+    expect(getPendingMessage(id).status).toBe("QUEUED");
+
+    connect();
+    expect(getPublishedContents()).toEqual(["첫째", "첫째"]);
+  });
+
+  it("다시 보낸 뒤의 응답 대기 중에 이전 확인 결과가 도착하면 무시한다", async () => {
+    const id = send("첫째");
+    const request = holdMessagesRequest();
+
+    await vi.advanceTimersByTimeAsync(RESPONSE_TIMEOUT_MS);
+    disconnect();
+    connect();
+    await request.respond();
+
+    expect(getPendingMessage(id).status).toBe("SENDING");
+  });
+
+  it("대기 메시지는 앞선 메시지의 저장을 확인한 뒤 이어서 보낸다", async () => {
+    disconnect();
+    const ids = [send("첫째"), send("둘째")];
+
+    connect();
+    const request = holdMessagesRequest();
+    await vi.advanceTimersByTimeAsync(RESPONSE_TIMEOUT_MS);
+    expect(getPublishedContents()).toEqual(["첫째"]);
+
+    saveOnServer(ids[0]);
+    await request.respond();
+
+    expect(getPendingMessage(ids[0])).toBeUndefined();
+    expect(getPublishedContents()).toEqual(["첫째", "둘째"]);
+  });
+
+  it("끊긴 뒤 대화방이 끝나 실패로 바뀐 메시지도 저장된 것이 확인되면 실패로 남기지 않는다", () => {
+    const id = send("첫째");
+
+    disconnect();
+    endRoomByFetchedStatus("ENDED");
+    expect(getPendingMessage(id).status).toBe("FAILED");
+
+    confirmAnonymousChatMessage(id);
+    expect(getPendingMessage(id)).toBeUndefined();
   });
 });
