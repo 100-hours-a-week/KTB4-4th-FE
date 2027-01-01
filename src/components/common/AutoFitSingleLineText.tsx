@@ -1,4 +1,4 @@
-// 컨테이너 너비에 맞춰 글자 크기를 줄이는 한 줄 텍스트 컴포넌트
+// 컨테이너 너비에 맞춰 글자 크기를 줄이고 최소 크기에서도 넘치면 줄을 바꾸는 텍스트 컴포넌트
 
 "use client";
 
@@ -13,6 +13,8 @@ type AutoFitSingleLineTextProps = {
 };
 
 const FITTING_SAFETY_RATIO = 0.99;
+// 가장 작은 글자 변수인 --text-caption과 같은 크기(기본 11px)
+const MIN_FONT_SIZE_REM = 0.6875;
 
 export default function AutoFitSingleLineText({
   children,
@@ -30,6 +32,7 @@ export default function AutoFitSingleLineText({
 
     text.style.visibility = "hidden";
     text.style.fontSize = "";
+    text.style.whiteSpace = "";
 
     const availableWidth = container.clientWidth;
     const naturalWidth = text.getBoundingClientRect().width;
@@ -44,7 +47,18 @@ export default function AutoFitSingleLineText({
     const baseFontSize = Number.parseFloat(window.getComputedStyle(text).fontSize);
     const fittedFontSize = baseFontSize * (availableWidth / naturalWidth) * FITTING_SAFETY_RATIO;
 
-    text.style.fontSize = `${fittedFontSize}px`;
+    const rootFontSize = Number.parseFloat(
+      window.getComputedStyle(document.documentElement).fontSize,
+    );
+    const minFontSize = Math.min(baseFontSize, MIN_FONT_SIZE_REM * rootFontSize);
+
+    if (fittedFontSize < minFontSize) {
+      text.style.fontSize = `${minFontSize}px`;
+      text.style.whiteSpace = "normal";
+    } else {
+      text.style.fontSize = `${fittedFontSize}px`;
+    }
+
     text.style.visibility = "visible";
   }, []);
 
@@ -76,7 +90,7 @@ export default function AutoFitSingleLineText({
     <p ref={containerRef} role={role} className={`overflow-hidden ${className ?? ""}`}>
       <span
         ref={textRef}
-        className="inline-block whitespace-nowrap"
+        className="inline-block wrap-anywhere whitespace-nowrap break-keep"
         style={{ visibility: "hidden" }}
       >
         {children}

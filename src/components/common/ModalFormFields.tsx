@@ -80,7 +80,7 @@ export default function ModalFormFields({
           aria-describedby={errorMessage ? errorId : undefined}
           className="block h-[96px] w-full resize-none rounded-[2px] border border-border-strong bg-surface p-3 align-top text-foreground placeholder:text-muted"
         />
-        <p className="mt-1 text-right text-[10px] text-muted">
+        <p className="mt-1 text-right text-caption text-muted">
           {textareaValue.length} / {maxLength}
         </p>
         {errorMessage && (
