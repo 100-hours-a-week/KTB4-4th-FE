@@ -87,6 +87,7 @@ const eslintConfig = defineConfig([
     "coverage/**",
     "node_modules/**",
     "out/**",
+    "storybook-static/**",
     "next-env.d.ts",
   ]),
 ]);
